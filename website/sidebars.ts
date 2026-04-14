@@ -124,6 +124,7 @@ const sidebars: SidebarsConfig = {
         'user-guide/messaging/telegram',
         'user-guide/messaging/discord',
         'user-guide/messaging/slack',
+        'user-guide/messaging/webex',
         'user-guide/messaging/whatsapp',
         'user-guide/messaging/signal',
         'user-guide/messaging/email',

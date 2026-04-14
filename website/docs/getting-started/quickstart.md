@@ -237,7 +237,17 @@ hermes config set terminal.backend docker    # Docker isolation
 hermes config set terminal.backend ssh       # Remote server
 ```
 
-### Voice mode
+### Connect messaging platforms
+
+Chat with Hermes from your phone or other surfaces via Telegram, Discord, Slack, Webex, WhatsApp, Signal, Email, or Home Assistant:
+
+```bash
+hermes gateway setup    # Interactive platform configuration
+```
+
+### Add voice mode
+
+Want microphone input in the CLI or spoken replies in messaging?
 
 ```bash
 # From the Hermes install directory (the curl installer placed it at
@@ -329,7 +339,7 @@ That sequence gets you from "broken vibes" back to a known state fast.
 
 - **[CLI Guide](../user-guide/cli.md)** — Master the terminal interface
 - **[Configuration](../user-guide/configuration.md)** — Customize your setup
-- **[Messaging Gateway](../user-guide/messaging/index.md)** — Connect Telegram, Discord, Slack, WhatsApp, Signal, Email, Home Assistant, Teams, and more
+- **[Messaging Gateway](../user-guide/messaging/index.md)** — Connect Telegram, Discord, Slack, Webex, WhatsApp, Signal, Email, Home Assistant, Teams, and more
 - **[Tools & Toolsets](../user-guide/features/tools.md)** — Explore available capabilities
 - **[AI Providers](../integrations/providers.md)** — Full provider list and setup details
 - **[Skills System](../user-guide/features/skills.md)** — Reusable workflows and knowledge
