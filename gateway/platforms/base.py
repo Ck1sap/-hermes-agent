@@ -2746,6 +2746,29 @@ class BasePlatformAdapter(ABC):
 
         await self._drain_pending_after_session_command(session_key, command_guard)
 
+    def _strip_leaked_shared_thread_prefix(self, text: str, event: MessageEvent) -> str:
+        """Hide internal shared-thread speaker labels from user-visible replies.
+
+        The gateway may prepend ``[User Name]`` to inbound shared-thread text as
+        model-only context.  If the model echoes that label back verbatim, strip
+        the exact leading prefix before platform delivery.  This stays narrow on
+        purpose so legitimate bracketed content is preserved.
+        """
+        if not text:
+            return text
+        source = getattr(event, "source", None)
+        if not source or source.chat_type == "dm" or not source.thread_id:
+            return text
+        if self.config.extra.get("thread_sessions_per_user", False):
+            return text
+        speaker_name = str(getattr(source, "user_name", "") or "").strip()
+        if not speaker_name:
+            return text
+        prefix = f"[{speaker_name}] "
+        if text.startswith(prefix):
+            return text[len(prefix):].lstrip()
+        return text
+
     async def handle_message(self, event: MessageEvent) -> None:
         """
         Process an incoming message.
@@ -2979,6 +3002,7 @@ class BasePlatformAdapter(ABC):
                 # where Telegram's sendPhoto recompression destroys legibility.
                 force_document_attachments = "[[as_document]]" in response
 
+                response = self._strip_leaked_shared_thread_prefix(response, event)
                 # Extract MEDIA:<path> tags (from TTS tool) before other processing
                 media_files, response = self.extract_media(response)
 
