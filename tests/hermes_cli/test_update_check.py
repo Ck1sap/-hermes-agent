@@ -17,7 +17,7 @@ def test_version_string_no_v_prefix():
 
 
 def test_check_for_updates_uses_cache(tmp_path, monkeypatch):
-    """When cache is fresh, check_for_updates should return cached value without calling git."""
+    """When cache is fresh for the current HEAD, check_for_updates should return cached value."""
     from hermes_cli.banner import check_for_updates
 
     # Create a fake git repo and fresh cache
@@ -25,15 +25,72 @@ def test_check_for_updates_uses_cache(tmp_path, monkeypatch):
     repo_dir.mkdir()
     (repo_dir / ".git").mkdir()
 
+    current_head = "abc123"
     cache_file = tmp_path / ".update_check"
-    cache_file.write_text(json.dumps({"ts": time.time(), "behind": 3}))
+    cache_file.write_text(json.dumps({"ts": time.time(), "behind": 3, "rev": f"git:{current_head}"}))
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     with patch("hermes_cli.banner.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stdout=f"{current_head}\n")
         result = check_for_updates()
 
     assert result == 3
-    mock_run.assert_not_called()
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0][:3] == ["git", "rev-parse", "HEAD"]
+
+
+def test_check_for_updates_ignores_legacy_null_rev_cache(tmp_path, monkeypatch):
+    """A fresh legacy cache with rev=null should miss for git installs and be refreshed."""
+    from hermes_cli.banner import check_for_updates
+
+    repo_dir = tmp_path / "hermes-agent"
+    repo_dir.mkdir()
+    (repo_dir / ".git").mkdir()
+
+    cache_file = tmp_path / ".update_check"
+    cache_file.write_text(json.dumps({"ts": time.time(), "behind": 201, "rev": None}))
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    with patch("hermes_cli.banner.subprocess.run") as mock_run:
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout="newhead\n"),  # git rev-parse HEAD
+            MagicMock(returncode=0, stdout=""),            # git fetch
+            MagicMock(returncode=0, stdout="0\n"),         # git rev-list
+        ]
+        result = check_for_updates()
+
+    assert result == 0
+    assert mock_run.call_count == 3
+    refreshed = json.loads(cache_file.read_text())
+    assert refreshed["rev"] == "git:newhead"
+    assert refreshed["behind"] == 0
+
+
+def test_check_for_updates_ignores_cache_for_previous_head(tmp_path, monkeypatch):
+    """A fresh cache for a different git HEAD should miss and be refreshed."""
+    from hermes_cli.banner import check_for_updates
+
+    repo_dir = tmp_path / "hermes-agent"
+    repo_dir.mkdir()
+    (repo_dir / ".git").mkdir()
+
+    cache_file = tmp_path / ".update_check"
+    cache_file.write_text(json.dumps({"ts": time.time(), "behind": 42, "rev": "git:oldhead"}))
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    with patch("hermes_cli.banner.subprocess.run") as mock_run:
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout="newhead\n"),  # git rev-parse HEAD
+            MagicMock(returncode=0, stdout=""),            # git fetch
+            MagicMock(returncode=0, stdout="0\n"),         # git rev-list
+        ]
+        result = check_for_updates()
+
+    assert result == 0
+    assert mock_run.call_count == 3
+    refreshed = json.loads(cache_file.read_text())
+    assert refreshed["rev"] == "git:newhead"
+    assert refreshed["behind"] == 0
 
 
 def test_check_for_updates_expired_cache(tmp_path, monkeypatch):
@@ -55,7 +112,7 @@ def test_check_for_updates_expired_cache(tmp_path, monkeypatch):
         result = check_for_updates()
 
     assert result == 5
-    assert mock_run.call_count == 2  # git fetch + git rev-list
+    assert mock_run.call_count == 3  # git rev-parse + git fetch + git rev-list
 
 
 def test_check_for_updates_no_git_dir(tmp_path, monkeypatch):
