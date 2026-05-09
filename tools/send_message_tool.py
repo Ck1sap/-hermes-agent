@@ -1955,7 +1955,11 @@ async def _send_yuanbao(chat_id, message, media_files=None):
 
 
 async def _send_zulip(pconfig, chat_id, message, media_files=None):
-    """Send via Zulip using the native adapter helper."""
+    """Send via Zulip using the native adapter helper.
+
+    Sends the text message first, then uploads and sends any media
+    attachments using the adapter's native file delivery methods.
+    """
     try:
         from gateway.platforms.zulip import ZulipAdapter, check_zulip_requirements
         if not check_zulip_requirements():
@@ -1969,10 +1973,61 @@ async def _send_zulip(pconfig, chat_id, message, media_files=None):
         if not connected:
             return _error("Zulip: failed to connect to server")
         try:
+            # 1. Send text message.
             result = await adapter.send(chat_id, message)
             if not result.success:
                 return _error(f"Zulip send failed: {result.error}")
-            return {"success": True, "platform": "zulip", "chat_id": chat_id, "message_id": result.message_id}
+
+            last_message_id = result.message_id
+            warnings = []
+
+            # 2. Send media attachments.
+            _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+            _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+
+            for media_path, is_voice in (media_files or []):
+                if not os.path.exists(media_path):
+                    warning = f"Media file not found, skipping: {media_path}"
+                    logger.warning(warning)
+                    warnings.append(warning)
+                    continue
+
+                ext = os.path.splitext(media_path)[1].lower()
+                try:
+                    if ext in _IMAGE_EXTS:
+                        media_result = await adapter.send_image_file(
+                            chat_id=chat_id, image_path=media_path
+                        )
+                    elif ext in _VIDEO_EXTS:
+                        media_result = await adapter.send_video(
+                            chat_id=chat_id, video_path=media_path
+                        )
+                    else:
+                        # Documents, markdown files, archives, etc.
+                        media_result = await adapter.send_document(
+                            chat_id=chat_id, file_path=media_path
+                        )
+
+                    if media_result.success:
+                        last_message_id = media_result.message_id or last_message_id
+                    else:
+                        warning = f"Media delivery failed for {media_path}: {media_result.error}"
+                        logger.warning(warning)
+                        warnings.append(warning)
+                except Exception as exc:
+                    warning = f"Media delivery exception for {media_path}: {exc}"
+                    logger.warning(warning)
+                    warnings.append(warning)
+
+            response = {
+                "success": True,
+                "platform": "zulip",
+                "chat_id": chat_id,
+                "message_id": last_message_id,
+            }
+            if warnings:
+                response["warnings"] = warnings
+            return response
         finally:
             await adapter.disconnect()
     except Exception as e:
