@@ -187,6 +187,7 @@ def make_runner(platform: Platform, session_entry: SessionEntry = None) -> "Gate
     runner.session_store.rewrite_transcript = MagicMock()
     runner.session_store.update_session = MagicMock()
     runner.session_store.reset_session = MagicMock()
+    runner.session_store._entries = {session_entry.session_key: session_entry}
 
     runner._running_agents = {}
     runner._pending_messages = {}
