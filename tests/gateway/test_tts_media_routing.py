@@ -119,9 +119,14 @@ async def test_streaming_delivery_routes_telegram_flac_media_tag_to_document_sen
         send_image_file=AsyncMock(return_value=SendResult(success=True, message_id="image")),
         send_video=AsyncMock(return_value=SendResult(success=True, message_id="video")),
     )
+    # Use a mock runner with required methods instead of bare object()
+    mock_runner = SimpleNamespace(
+        _thread_metadata_for_source=lambda source, reply_to=None: {"thread_id": "topic-1"},
+        _reply_anchor_for_event=lambda event: None,
+    )
 
     await GatewayRunner._deliver_media_from_response(
-        object(),
+        mock_runner,
         "MEDIA:/tmp/speech.flac",
         event,
         adapter,
@@ -148,9 +153,13 @@ async def test_streaming_delivery_routes_non_voice_telegram_ogg_media_tag_to_doc
         send_image_file=AsyncMock(return_value=SendResult(success=True, message_id="image")),
         send_video=AsyncMock(return_value=SendResult(success=True, message_id="video")),
     )
+    mock_runner = SimpleNamespace(
+        _thread_metadata_for_source=lambda source, reply_to=None: {"thread_id": "topic-1"},
+        _reply_anchor_for_event=lambda event: None,
+    )
 
     await GatewayRunner._deliver_media_from_response(
-        object(),
+        mock_runner,
         "MEDIA:/tmp/speech.ogg",
         event,
         adapter,
@@ -179,9 +188,13 @@ async def test_streaming_delivery_routes_telegram_mp3_media_tag_to_voice_sender(
         send_image_file=AsyncMock(return_value=SendResult(success=True, message_id="image")),
         send_video=AsyncMock(return_value=SendResult(success=True, message_id="video")),
     )
+    mock_runner = SimpleNamespace(
+        _thread_metadata_for_source=lambda source, reply_to=None: {"thread_id": "topic-1"},
+        _reply_anchor_for_event=lambda event: None,
+    )
 
     await GatewayRunner._deliver_media_from_response(
-        object(),
+        mock_runner,
         "MEDIA:/tmp/speech.mp3",
         event,
         adapter,
