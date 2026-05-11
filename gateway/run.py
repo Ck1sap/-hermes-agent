@@ -5194,6 +5194,13 @@ class GatewayRunner:
                 return None
             return SlackAdapter(config)
 
+        elif platform == Platform.WEBEX:
+            from gateway.platforms.webex import WebexAdapter, check_webex_requirements
+            if not check_webex_requirements():
+                logger.warning("Webex: aiohttp not installed")
+                return None
+            return WebexAdapter(config)
+
         elif platform == Platform.SIGNAL:
             from gateway.platforms.signal import SignalAdapter, check_signal_requirements
             if not check_signal_requirements():
@@ -5350,6 +5357,7 @@ class GatewayRunner:
             Platform.DISCORD: "DISCORD_ALLOWED_USERS",
             Platform.WHATSAPP: "WHATSAPP_ALLOWED_USERS",
             Platform.SLACK: "SLACK_ALLOWED_USERS",
+            Platform.WEBEX: "WEBEX_ALLOWED_USERS",
             Platform.SIGNAL: "SIGNAL_ALLOWED_USERS",
             Platform.EMAIL: "EMAIL_ALLOWED_USERS",
             Platform.SMS: "SMS_ALLOWED_USERS",
@@ -5376,6 +5384,7 @@ class GatewayRunner:
             Platform.DISCORD: "DISCORD_ALLOW_ALL_USERS",
             Platform.WHATSAPP: "WHATSAPP_ALLOW_ALL_USERS",
             Platform.SLACK: "SLACK_ALLOW_ALL_USERS",
+            Platform.WEBEX: "WEBEX_ALLOW_ALL_USERS",
             Platform.SIGNAL: "SIGNAL_ALLOW_ALL_USERS",
             Platform.EMAIL: "EMAIL_ALLOW_ALL_USERS",
             Platform.SMS: "SMS_ALLOW_ALL_USERS",
@@ -6910,6 +6919,25 @@ class GatewayRunner:
                 pass
         return source
 
+    def _strip_leaked_shared_thread_prefix(
+        self,
+        text: Optional[str],
+        source: SessionSource,
+    ) -> str:
+        """Hide internal shared-thread speaker labels from user-visible replies."""
+        text = str(text or "")
+        if not text or not source or source.chat_type == "dm" or not source.thread_id:
+            return text
+        if getattr(self.config, "thread_sessions_per_user", False):
+            return text
+        speaker_name = str(getattr(source, "user_name", "") or "").strip()
+        if not speaker_name:
+            return text
+        prefix = f"[{speaker_name}] "
+        if text.startswith(prefix):
+            return text[len(prefix):].lstrip()
+        return text
+
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
@@ -7543,6 +7571,8 @@ class GatewayRunner:
                     "results. This can happen with some models — try again or "
                     "rephrase your question."
                 )
+
+            response = self._strip_leaked_shared_thread_prefix(response, source)
             agent_messages = agent_result.get("messages", [])
             _response_time = time.time() - _msg_start_time
             _api_calls = agent_result.get("api_calls", 0)
@@ -15212,7 +15242,10 @@ class GatewayRunner:
                 _stream_consumer.finish()
             
             # Return final response, or a message if something went wrong
-            final_response = result.get("final_response")
+            final_response = self._strip_leaked_shared_thread_prefix(
+                result.get("final_response"),
+                source,
+            )
 
             # Extract actual token counts from the agent instance used for this run
             _last_prompt_toks = 0
