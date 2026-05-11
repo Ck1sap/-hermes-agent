@@ -231,6 +231,7 @@ class TestSendMessageTool:
             "hello",
             thread_id=None,
             media_files=[],
+            force_document=False,
         )
         mirror_mock.assert_called_once_with(
             "webex",
@@ -267,6 +268,7 @@ class TestSendMessageTool:
             "",
             thread_id=None,
             media_files=[("/tmp/example.ogg", False)],
+            force_document=False,
         )
         mirror_mock.assert_called_once_with(
             "telegram",
