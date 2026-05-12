@@ -108,8 +108,12 @@ from tools.tool_backend_helpers import managed_nous_tools_enabled, prefers_gatew
 from tools.url_safety import is_safe_url
 from tools.website_policy import check_website_access
 import sys
+from tools.camofox_web_extract import camofox_extract, camofox_extract_available
 
 logger = logging.getLogger(__name__)
+
+_SEARCH_BACKENDS = ("parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs")
+_EXTRACT_BACKENDS = _SEARCH_BACKENDS + ("camofox",)
 
 
 # ─── Backend Selection ────────────────────────────────────────────────────────
@@ -134,7 +138,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in {"parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs"}:
+    if configured in _SEARCH_BACKENDS:
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
@@ -191,7 +195,8 @@ def _get_capability_backend(capability: str) -> str:
     """
     cfg = _load_web_config()
     specific = (cfg.get(f"{capability}_backend") or "").lower().strip()
-    if specific and _is_backend_available(specific):
+    allowed = _EXTRACT_BACKENDS if capability == "extract" else _SEARCH_BACKENDS
+    if specific in allowed and _is_backend_available(specific):
         return specific
     return _get_backend()
 
@@ -212,6 +217,8 @@ def _is_backend_available(backend: str) -> bool:
         return _has_env("BRAVE_SEARCH_API_KEY")
     if backend == "ddgs":
         return _ddgs_package_importable()
+    if backend == "camofox":
+        return camofox_extract_available()
     return False
 
 
@@ -228,6 +235,58 @@ def _ddgs_package_importable() -> bool:
         return True
     except ImportError:
         return False
+
+
+def _policy_blocked_result(url: str, blocked: Dict[str, Any], title: str = "") -> Dict[str, Any]:
+    return {
+        "url": url,
+        "title": title,
+        "content": "",
+        "raw_content": "",
+        "error": blocked["message"],
+        "blocked_by_policy": {
+            "host": blocked["host"],
+            "rule": blocked["rule"],
+            "source": blocked["source"],
+        },
+    }
+
+
+def _unsafe_url_result(url: str, title: str = "") -> Dict[str, Any]:
+    return {
+        "url": url,
+        "title": title,
+        "content": "",
+        "raw_content": "",
+        "error": "Blocked: URL targets a private or internal network address",
+    }
+
+
+def _guard_camofox_extract_result(result: Dict[str, Any], requested_url: str) -> Dict[str, Any]:
+    """Apply final URL guards before exposing Camofox-extracted content."""
+    final_url = str(result.get("url") or requested_url)
+    title = str(result.get("title") or "")
+    has_content = bool(result.get("content") or result.get("raw_content"))
+
+    # Preserve backend per-URL errors that do not expose content.
+    if result.get("error") and not has_content:
+        result.setdefault("url", final_url)
+        result.setdefault("title", title)
+        result.setdefault("content", "")
+        result.setdefault("raw_content", "")
+        return result
+
+    if not is_safe_url(final_url):
+        return _unsafe_url_result(final_url, title)
+
+    blocked = check_website_access(final_url)
+    if blocked:
+        logger.info("Blocked redirected Camofox web_extract for %s by rule %s", blocked["host"], blocked["rule"])
+        return _policy_blocked_result(final_url, blocked, title)
+
+    result["url"] = final_url
+    result.setdefault("title", title)
+    return result
 
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
 
@@ -313,6 +372,7 @@ def _web_requires_env() -> list[str]:
         "TOOL_GATEWAY_DOMAIN",
         "TOOL_GATEWAY_SCHEME",
         "TOOL_GATEWAY_USER_TOKEN",
+        "CAMOFOX_URL",
     ]
 
 
@@ -1396,6 +1456,7 @@ async def web_extract_tool(
     
     try:
         logger.info("Extracting content from %d URL(s)", len(urls))
+        skip_llm_processing = False
 
         # ── SSRF protection — filter out private/internal URLs before any backend ──
         safe_urls = []
@@ -1426,13 +1487,49 @@ async def web_extract_tool(
                     "include_images": False,
                 })
                 results = _normalize_tavily_documents(raw, fallback_url=safe_urls[0] if safe_urls else "")
-            elif backend in {"searxng", "brave-free", "ddgs"}:
+            elif backend == "camofox":
+                logger.info("Camofox extract: %d URL(s)", len(safe_urls))
+                skip_llm_processing = True
+                from tools.interrupt import is_interrupted as _is_interrupted
+
+                result_slots: List[Optional[Dict[str, Any]]] = [None] * len(safe_urls)
+                camofox_urls: List[str] = []
+                camofox_indices: List[int] = []
+                for idx, url in enumerate(safe_urls):
+                    if _is_interrupted():
+                        result_slots[idx] = {"url": url, "title": "", "content": "", "raw_content": "", "error": "Interrupted"}
+                        continue
+
+                    blocked = check_website_access(url)
+                    if blocked:
+                        logger.info("Blocked Camofox web_extract for %s by rule %s", blocked["host"], blocked["rule"])
+                        result_slots[idx] = _policy_blocked_result(url, blocked)
+                        continue
+
+                    camofox_indices.append(idx)
+                    camofox_urls.append(url)
+
+                if camofox_urls:
+                    extracted = await camofox_extract(camofox_urls)
+                    for idx, extracted_result in zip(camofox_indices, extracted):
+                        result_slots[idx] = _guard_camofox_extract_result(extracted_result, safe_urls[idx])
+                    for idx in camofox_indices[len(extracted):]:
+                        result_slots[idx] = {
+                            "url": safe_urls[idx],
+                            "title": "",
+                            "content": "",
+                            "raw_content": "",
+                            "error": "Camofox extraction returned no result for this URL",
+                        }
+
+                results = [result for result in result_slots if result is not None]
+            elif backend in ("searxng", "brave-free", "ddgs"):
                 # These backends are search-only — they cannot extract URL content
                 _label = {"searxng": "SearXNG", "brave-free": "Brave Search (free tier)", "ddgs": "DuckDuckGo (ddgs)"}[backend]
                 return json.dumps({
                     "success": False,
                     "error": f"{_label} is a search-only backend and cannot extract URL content. "
-                             "Set web.extract_backend to firecrawl, tavily, exa, or parallel.",
+                             "Set web.extract_backend to camofox, firecrawl, tavily, exa, or parallel.",
                 }, ensure_ascii=False)
             else:
                 # ── Firecrawl extraction ──
@@ -1553,8 +1650,10 @@ async def web_extract_tool(
         effective_model = model or _get_default_summarizer_model()
         auxiliary_available = check_auxiliary_model()
         
-        # Process each result with LLM if enabled
-        if use_llm_processing and auxiliary_available:
+        # Process each result with LLM if enabled. Camofox extraction already
+        # returns deterministic cleaned Markdown and intentionally skips LLM
+        # rewriting even when callers pass use_llm_processing=True.
+        if use_llm_processing and auxiliary_available and not skip_llm_processing:
             logger.info("Processing extracted content with LLM (parallel)...")
             debug_call_data["processing_applied"].append("llm_processing")
             
@@ -1620,9 +1719,11 @@ async def web_extract_tool(
                 else:
                     logger.warning("%s (no content to process)", url)
         else:
-            if use_llm_processing and not auxiliary_available:
+            if use_llm_processing and not auxiliary_available and not skip_llm_processing:
                 logger.warning("LLM processing requested but no auxiliary model available, returning raw content")
                 debug_call_data["processing_applied"].append("llm_processing_unavailable")
+            elif skip_llm_processing:
+                debug_call_data["processing_applied"].append("camofox_deterministic_markdown")
             # Print summary of extracted pages for debugging (original behavior)
             for result in response.get('results', []):
                 url = result.get('url', 'Unknown URL')
@@ -2111,14 +2212,18 @@ def check_firecrawl_api_key() -> bool:
 
 
 def check_web_api_key() -> bool:
-    """Check whether the configured web backend is available."""
-    configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in {"exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs"}:
+    """Check whether at least one configured web capability backend is available."""
+    cfg = _load_web_config()
+
+    for capability, allowed in (("search", _SEARCH_BACKENDS), ("extract", _EXTRACT_BACKENDS)):
+        specific = (cfg.get(f"{capability}_backend") or "").lower().strip()
+        if specific in allowed and _is_backend_available(specific):
+            return True
+
+    configured = (cfg.get("backend") or "").lower().strip()
+    if configured in _SEARCH_BACKENDS:
         return _is_backend_available(configured)
-    return any(
-        _is_backend_available(backend)
-        for backend in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs")
-    )
+    return any(_is_backend_available(backend) for backend in _SEARCH_BACKENDS)
 
 
 def check_auxiliary_model() -> bool:
