@@ -226,6 +226,88 @@ class TestTryActivateFallback:
             assert agent.client is mock_client
             assert agent.model == "my-model"
 
+    def test_explicit_api_mode_respected(self):
+        """An ``api_mode`` declared on the fallback entry must be honored.
+
+        A custom provider that speaks a non-default protocol but whose
+        provider name / base URL doesn't match any heuristic (e.g. an
+        Anthropic-speaking local shim) must still resolve to the declared
+        mode. Regression test for the fallback-path analogue of #9146 /
+        #10814.
+        """
+        agent = _make_agent(
+            fallback_model={
+                "provider": "custom:anthropic-shim",
+                "model": "claude-sonnet-4.6",
+                "api_mode": "anthropic_messages",
+            },
+        )
+        mock_client = _mock_resolve(
+            api_key="shim-key",
+            base_url="http://127.0.0.1:9000",
+        )
+        with patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            return_value=(mock_client, "claude-sonnet-4.6"),
+        ), patch(
+            "agent.anthropic_adapter.build_anthropic_client",
+            return_value=MagicMock(),
+        ):
+            assert agent._try_activate_fallback() is True
+            assert agent.api_mode == "anthropic_messages"
+            assert agent.provider == "custom:anthropic-shim"
+            assert agent.model == "claude-sonnet-4.6"
+
+    def test_explicit_api_mode_overrides_heuristics(self):
+        """Explicit ``api_mode`` wins over URL / model heuristics.
+
+        A base URL that would otherwise fall through to ``chat_completions``
+        must still honor the entry's declared mode.
+        """
+        agent = _make_agent(
+            fallback_model={
+                "provider": "custom:anthropic-shim",
+                "model": "claude-sonnet-4.6",
+                "api_mode": "anthropic_messages",
+            },
+        )
+        mock_client = _mock_resolve(
+            api_key="shim-key",
+            base_url="http://127.0.0.1:4000/chat",
+        )
+        with patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            return_value=(mock_client, "claude-sonnet-4.6"),
+        ), patch(
+            "agent.anthropic_adapter.build_anthropic_client",
+            return_value=MagicMock(),
+        ):
+            assert agent._try_activate_fallback() is True
+            assert agent.api_mode == "anthropic_messages"
+
+    def test_absent_api_mode_falls_through_to_heuristics(self):
+        """When no explicit ``api_mode`` is set, heuristics still apply.
+
+        Baseline check that the explicit-mode shortcut doesn't regress the
+        existing URL/name-based resolution path.
+        """
+        agent = _make_agent(
+            fallback_model={
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4",
+            },
+        )
+        mock_client = _mock_resolve(
+            api_key="sk-or-key",
+            base_url="https://openrouter.ai/api/v1",
+        )
+        with patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            return_value=(mock_client, "anthropic/claude-sonnet-4"),
+        ):
+            assert agent._try_activate_fallback() is True
+            assert agent.api_mode == "chat_completions"
+
     def test_prompt_caching_enabled_for_claude_on_openrouter(self):
         agent = _make_agent(
             fallback_model={"provider": "openrouter", "model": "anthropic/claude-sonnet-4"},
