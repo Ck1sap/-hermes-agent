@@ -5440,14 +5440,24 @@ class HermesCLI:
         else:
             print("  Recent sessions:")
         print()
-        print(f"  {'Title':<32} {'Preview':<40} {'Last Active':<13} {'ID'}")
-        print(f"  {'─' * 32} {'─' * 40} {'─' * 13} {'─' * 24}")
+        # Render each session across two lines so long titles are never
+        # silently truncated — copying the displayed title was previously
+        # producing "Session not found" because the list clipped titles
+        # to 30 chars while `/resume` required an exact match.
+        preview_cap = 100
         for session in sessions:
-            title = (session.get("title") or "—")[:30]
-            preview = (session.get("preview") or "")[:38]
+            title = session.get("title") or "—"
+            preview = (session.get("preview") or "").strip()
+            if len(preview) > preview_cap:
+                preview = preview[: preview_cap - 1] + "…"
             last_active = _relative_time(session.get("last_active"))
-            print(f"  {title:<32} {preview:<40} {last_active:<13} {session['id']}")
-        print()
+            sid = session["id"]
+            print(f"  {title}")
+            meta = f"    id: {sid}  ·  {last_active}"
+            if preview:
+                meta += f"  ·  {preview}"
+            print(meta)
+            print()
         print("  Use /resume <session id or title> to continue where you left off.")
         print()
         return True
