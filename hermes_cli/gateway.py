@@ -2155,6 +2155,7 @@ StartLimitIntervalSec=0
 Type=simple
 User={username}
 Group={group_name}
+ExecStartPre=-/bin/rm -f {hermes_home}/gateway.pid
 ExecStart={python_path} -m hermes_cli.main{f" {profile_arg}" if profile_arg else ""} gateway run --replace
 WorkingDirectory={working_dir}
 Environment="HOME={home_dir}"
@@ -2193,6 +2194,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+ExecStartPre=-/bin/rm -f {hermes_home}/gateway.pid
 ExecStart={python_path} -m hermes_cli.main{f" {profile_arg}" if profile_arg else ""} gateway run --replace
 WorkingDirectory={working_dir}
 Environment="PATH={sane_path}"
