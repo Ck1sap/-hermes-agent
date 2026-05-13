@@ -692,6 +692,20 @@ class DiscordAdapter(BasePlatformAdapter):
                 command_prefix="!",  # Not really used, we handle raw messages
                 intents=intents,
                 allowed_mentions=_build_allowed_mentions(),
+                # Explicitly publish native slash commands for guild installs.
+                # Without this, discord.py can inherit the application's
+                # user-install default and register commands with
+                # integration_types=[1], which makes them invisible in guilds
+                # even though the bot itself can read/send messages there.
+                allowed_installs=discord.app_commands.AppInstallationType(
+                    guild=True,
+                    user=True,
+                ),
+                allowed_contexts=discord.app_commands.AppCommandContext(
+                    guild=True,
+                    dm_channel=True,
+                    private_channel=True,
+                ),
                 **proxy_kwargs_for_bot(proxy_url),
             )
             adapter_self = self  # capture for closure
@@ -3714,6 +3728,32 @@ class DiscordAdapter(BasePlatformAdapter):
                     fallback_error,
                 )
                 return None
+
+    async def rename_thread(self, thread_id: str, name: str) -> bool:
+        """Best-effort rename of a Discord thread.
+
+        The gateway calls this after Hermes auto-generates a session title, so
+        auto-created Discord threads can move from the initial message preview
+        to the richer session title.  Only a thread ID is accepted here; the
+        gateway decides when retitling is appropriate.
+        """
+        if not self._client or not thread_id or not name:
+            return False
+        try:
+            channel = self._client.get_channel(int(thread_id))
+            if channel is None:
+                channel = await self._client.fetch_channel(int(thread_id))
+            if channel is None or not isinstance(channel, discord.Thread):
+                return False
+            current_name = str(getattr(channel, "name", "") or "")
+            if current_name == name:
+                return True
+            await channel.edit(name=name, reason="Hermes auto-generated session title")
+            logger.info("[%s] Renamed Discord thread %s to %r", self.name, thread_id, name)
+            return True
+        except Exception:
+            logger.debug("[%s] Failed to rename Discord thread %s", self.name, thread_id, exc_info=True)
+            return False
 
     async def create_handoff_thread(
         self,
