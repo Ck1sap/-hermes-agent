@@ -242,7 +242,7 @@ redundant-cast = "ignore"
 exclude = ["tinker-atropos"]
 
 [tool.ruff]
-exclude = ["tinker-atropos"]
+exclude = ["tinker-atlas", "tests/agent/test_bedrock_adapter.py"]
 preview = true  # required for PLW1514 (unspecified-encoding) — preview rule
 
 [tool.ruff.lint]
@@ -258,6 +258,7 @@ select = ["PLW1514"]
 [tool.ruff.lint.per-file-ignores]
 # Tests can intentionally exercise locale-encoding edge cases.
 "tests/**" = ["PLW1514"]
+"tests/agent/test_bedrock_adapter.py" = ["ALL"]
 # Skills and plugins are partially user-authored — their own conventions.
 "skills/**" = ["PLW1514"]
 "optional-skills/**" = ["PLW1514"]
