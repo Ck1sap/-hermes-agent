@@ -10171,6 +10171,29 @@ class AIAgent:
 
         return msg
 
+    @staticmethod
+    def _build_empty_assistant_placeholder() -> dict:
+        """Return a synthetic assistant message used only to keep history valid."""
+        return {
+            "role": "assistant",
+            "content": "(empty)",
+            "finish_reason": "stop",
+        }
+
+    @staticmethod
+    def _tool_batch_has_end_turn(tool_calls) -> bool:
+        """Return True when any tool in the batch can legally end the turn."""
+        if not tool_calls:
+            return False
+        from tools.registry import registry
+
+        for tool_call in tool_calls:
+            function = getattr(tool_call, "function", None)
+            name = getattr(function, "name", None)
+            if name and registry.is_end_turn(name):
+                return True
+        return False
+
     def _needs_thinking_reasoning_pad(self) -> bool:
         """Return True when the active provider enforces reasoning_content echo-back.
 
@@ -15010,6 +15033,9 @@ class AIAgent:
                     # flag so it can fire again if the model goes empty on
                     # a LATER tool round.
                     self._post_tool_empty_retried = False
+                    self._last_tool_calls_all_end_turn = self._tool_batch_has_end_turn(
+                        assistant_message.tool_calls
+                    )
 
                     messages.append(assistant_msg)
                     self._emit_interim_assistant_message(assistant_msg)
@@ -15036,6 +15062,19 @@ class AIAgent:
                             f"⚠️ Tool guardrail halted {decision.tool_name}: {decision.code}"
                         )
                         messages.append({"role": "assistant", "content": final_response})
+                        break
+
+                    if self._last_tool_calls_all_end_turn:
+                        _turn_exit_reason = "end_turn_tool_batch"
+                        messages.append(self._build_empty_assistant_placeholder())
+                        clean = self._strip_think_blocks(turn_content).strip()
+                        if clean and getattr(self, "interim_assistant_callback", None) is not None:
+                            self._response_was_previewed = True
+                        final_response = clean
+                        self._last_content_with_tools = None
+                        self._last_content_tools_all_housekeeping = False
+                        self._last_tool_calls_all_end_turn = False
+                        self._empty_content_retries = 0
                         break
 
                     # Reset per-turn retry counters after successful tool
@@ -15188,6 +15227,23 @@ class AIAgent:
                             m.get("role") == "tool"
                             for m in messages[-5:]  # check recent messages
                         )
+                        # If any recent tool was an end_turn tool, the model
+                        # going silent is correct behaviour — skip the nudge.
+                        # Using "any" rather than "all": a mixed batch like
+                        # [kb_search, trigger_handover] should also suppress
+                        # the nudge because trigger_handover ended the turn.
+                        if _prior_was_tool:
+                            from tools.registry import registry as _reg
+                            _recent_tool_names = [
+                                m.get("name")
+                                for m in messages[-5:]
+                                if m.get("role") == "tool" and m.get("name")
+                            ]
+                            _prior_any_end_turn = bool(_recent_tool_names) and any(
+                                _reg.is_end_turn(n) for n in _recent_tool_names
+                            )
+                        else:
+                            _prior_any_end_turn = False
                         # Detect Qwen3/Ollama-style in-content thinking blocks.
                         # Ollama puts <think> in the content field (not in
                         # reasoning_content), so _has_structured below would
@@ -15202,6 +15258,7 @@ class AIAgent:
                         )
                         if (
                             _prior_was_tool
+                            and not _prior_any_end_turn  # silent after end_turn tool is intentional
                             and not getattr(self, "_post_tool_empty_retried", False)
                             and not _has_inline_thinking  # thinking model still working — let prefill handle
                         ):
@@ -15253,7 +15310,7 @@ class AIAgent:
                             or getattr(assistant_message, "reasoning_details", None)
                             or _has_inline_thinking
                         )
-                        if _has_structured and self._thinking_prefill_retries < 2:
+                        if _has_structured and not _prior_any_end_turn and self._thinking_prefill_retries < 2:
                             self._thinking_prefill_retries += 1
                             logger.info(
                                 "Thinking-only response (no visible content) — "
