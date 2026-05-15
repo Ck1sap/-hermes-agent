@@ -2008,7 +2008,16 @@ def _build_user_local_paths(home: Path, path_entries: list[str]) -> list[str]:
         str(home / "go" / "bin"),            # Go tools
         str(home / ".npm-global" / "bin"),   # npm global packages
     ]
-    return [p for p in candidates if p not in path_entries and Path(p).exists()]
+    existing = []
+    for p in candidates:
+        if p in path_entries:
+            continue
+        try:
+            if Path(p).exists():
+                existing.append(p)
+        except OSError:
+            continue
+    return existing
 
 
 def _build_wsl_interop_paths(path_entries: list[str]) -> list[str]:
@@ -2111,21 +2120,37 @@ def _build_service_path_dirs(project_root: Path | None = None) -> list[str]:
     candidates = []
 
     venv_bin = project_root / "venv" / "bin"
-    if venv_bin.is_dir():
+    try:
+        venv_exists = venv_bin.is_dir()
+    except OSError:
+        venv_exists = False
+    if venv_exists:
         candidates.append(str(venv_bin))
     elif sys.prefix != sys.base_prefix:
         candidates.append(str(Path(sys.prefix) / "bin"))
 
     node_bin = project_root / "node_modules" / ".bin"
-    if node_bin.is_dir():
+    try:
+        node_exists = node_bin.is_dir()
+    except OSError:
+        node_exists = False
+    if node_exists:
         candidates.append(str(node_bin))
 
     hermes_home = get_hermes_home()
     hermes_node = hermes_home / "node" / "bin"
-    if hermes_node.is_dir():
+    try:
+        hermes_node_exists = hermes_node.is_dir()
+    except OSError:
+        hermes_node_exists = False
+    if hermes_node_exists:
         candidates.append(str(hermes_node))
     hermes_nm = hermes_home / "node_modules" / ".bin"
-    if hermes_nm.is_dir():
+    try:
+        hermes_nm_exists = hermes_nm.is_dir()
+    except OSError:
+        hermes_nm_exists = False
+    if hermes_nm_exists:
         candidates.append(str(hermes_nm))
 
     return candidates
@@ -2138,7 +2163,10 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
     venv_dir = str(detected_venv) if detected_venv else str(PROJECT_ROOT / "venv")
 
     path_entries = _build_service_path_dirs()
-    resolved_node = shutil.which("node")
+    try:
+        resolved_node = shutil.which("node")
+    except OSError:
+        resolved_node = None
     if resolved_node:
         resolved_node_dir = str(Path(resolved_node).resolve().parent)
         if resolved_node_dir not in path_entries:
@@ -2782,7 +2810,10 @@ def generate_launchd_plist() -> str:
     # Resolve the directory containing the node binary (e.g. Homebrew, nvm)
     # so it's explicitly in PATH even if the user's shell PATH changes later.
     priority_dirs = _build_service_path_dirs()
-    resolved_node = shutil.which("node")
+    try:
+        resolved_node = shutil.which("node")
+    except OSError:
+        resolved_node = None
     if resolved_node:
         resolved_node_dir = str(Path(resolved_node).resolve().parent)
         if resolved_node_dir not in priority_dirs:
@@ -3746,11 +3777,8 @@ def _platform_status(platform: dict) -> str:
                 configured = bool(entry.is_connected(synthetic))
             except Exception:
                 configured = False
-        if not configured:
-            try:
-                configured = bool(entry.check_fn())
-            except Exception:
-                configured = False
+        if not configured and entry.required_env:
+            configured = all(bool(get_env_value(name)) for name in entry.required_env)
         return "configured" if configured else "not configured"
 
     token_var = platform.get("token_var", "")

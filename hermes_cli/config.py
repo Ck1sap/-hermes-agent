@@ -786,6 +786,12 @@ DEFAULT_CONFIG = {
     #   See: https://openrouter.ai/docs/guides/features/response-caching
     # response_cache_ttl: how long cached responses remain valid, in seconds (1-86400).
     #   Default 300 (5 minutes). Only used when response_cache is enabled.
+    # model_metadata_disk_cache: persist model/context/pricing metadata so fresh
+    #   Hermes processes avoid a cold OpenRouter /models request and can keep
+    #   working from stale metadata when offline.
+    # model_metadata_cache_ttl: freshness window for the memory/disk metadata
+    #   cache in seconds. Set HERMES_OPENROUTER_METADATA_CACHE_TTL to override
+    #   this for a process without editing config.yaml.
     # min_coding_score: knob for the openrouter/pareto-code router (0.0-1.0).
     #   Only applied when model.model is "openrouter/pareto-code". Higher
     #   values route to stronger (more expensive) coders; lower values open
@@ -797,6 +803,8 @@ DEFAULT_CONFIG = {
     "openrouter": {
         "response_cache": True,
         "response_cache_ttl": 300,
+        "model_metadata_disk_cache": True,
+        "model_metadata_cache_ttl": 3600,
         "min_coding_score": 0.65,
     },
 
@@ -1203,6 +1211,9 @@ DEFAULT_CONFIG = {
     # always goes to ~/.hermes/skills/.
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
+        # Skills to preload into every CLI/TUI session. CLI --skills is
+        # additive; --ignore-rules skips this config-driven preload.
+        "preload": [],
         # Substitute ${HERMES_SKILL_DIR} and ${HERMES_SESSION_ID} in SKILL.md
         # content with the absolute skill directory and the active session id
         # before the agent sees it.  Lets skill authors reference bundled
