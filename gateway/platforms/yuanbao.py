@@ -3292,7 +3292,10 @@ class ConnectionManager:
     def schedule_reconnect(self) -> None:
         """Schedule a reconnect only if running and not already reconnecting."""
         if self._adapter._running and not self._reconnecting:
-            asyncio.create_task(self._reconnect_with_backoff())
+            self._adapter._track_task(asyncio.create_task(
+                self._reconnect_with_backoff(),
+                name=f"yuanbao-reconnect-{self._adapter.name}",
+            ))
 
     async def _reconnect_with_backoff(self) -> bool:
         """Reconnect with exponential backoff (1s, 2s, 4s, … up to 60s)."""
