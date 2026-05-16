@@ -15838,6 +15838,7 @@ class GatewayRunner:
                     from agent.title_generator import maybe_auto_title
                     all_msgs = result_holder[0].get("messages", []) if result_holder[0] else []
                     maybe_auto_title_kwargs = {
+                        "llm_client": getattr(agent, "client", None) if agent else None,
                         "main_runtime": {
                             "model": getattr(agent, "model", None),
                             "provider": getattr(agent, "provider", None),
