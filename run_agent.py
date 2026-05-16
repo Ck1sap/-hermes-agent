@@ -1062,6 +1062,9 @@ def _routermint_headers() -> dict:
     }
 
 
+_CUSTOM_ENDPOINT_COMPAT_UA = "Mozilla/5.0 HermesCompat"
+
+
 def _pool_may_recover_from_rate_limit(
     pool, *, provider: str | None = None, base_url: str | None = None
 ) -> bool:
@@ -1108,6 +1111,11 @@ def _qwen_portal_headers() -> dict:
         "X-DashScope-UserAgent": _ua,
         "X-DashScope-AuthType": "qwen-oauth",
     }
+
+
+def _custom_endpoint_headers() -> dict:
+    """Neutral User-Agent for OpenAI-compatible proxies that block SDK defaults."""
+    return {"User-Agent": _CUSTOM_ENDPOINT_COMPAT_UA}
 
 
 class AIAgent:
@@ -1697,6 +1705,8 @@ class AIAgent:
                 elif base_url_host_matches(effective_base, "chatgpt.com"):
                     from agent.auxiliary_client import _codex_cloudflare_headers
                     client_kwargs["default_headers"] = _codex_cloudflare_headers(api_key)
+                elif self.provider and self.provider.startswith("custom"):
+                    client_kwargs["default_headers"] = _custom_endpoint_headers()
                 elif "default_headers" not in client_kwargs:
                     # Fall back to profile.default_headers for providers that
                     # declare custom headers (e.g. Vercel AI Gateway attribution,
@@ -7546,6 +7556,8 @@ class AIAgent:
             self._client_kwargs["default_headers"] = _codex_cloudflare_headers(
                 self._client_kwargs.get("api_key", "")
             )
+        elif self.provider and self.provider.startswith("custom"):
+            self._client_kwargs["default_headers"] = _custom_endpoint_headers()
         else:
             # No URL-specific headers — check profile.default_headers before clearing.
             _ph_headers = None
