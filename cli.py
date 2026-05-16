@@ -11090,16 +11090,12 @@ class HermesCLI:
                     # user-visible warning channel so a depleted auxiliary
                     # provider doesn't silently leave sessions untitled
                     # (issue #15775).
-                    _title_failure_cb = getattr(
-                        self.agent, "_emit_auxiliary_failure", None
-                    ) if self.agent else None
                     maybe_auto_title(
                         self._session_db,
                         self.session_id,
                         message,
                         response,
                         self.conversation_history,
-                        failure_callback=_title_failure_cb,
                         main_runtime={
                             "model": self.model,
                             "provider": self.provider,
