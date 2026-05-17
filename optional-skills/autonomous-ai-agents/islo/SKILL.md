@@ -2,7 +2,8 @@
 name: islo
 description: "Delegate work to islo.dev — a secure sandbox CLI for AI-generated code. Each sandbox is a hardware-virtualized Kata Container running Cursor or Claude on a chosen GitHub repo. Use for autonomous build, code review, refinement, parallel planning, issue triage, and log analysis."
 version: 1.0.0
-author: Hermes Agent + islo-labs
+author: Hermes Agent
+maintainer: islo-labs
 license: MIT
 platforms: [linux, macos]
 metadata:
@@ -20,7 +21,7 @@ prerequisites:
 
 **Mental model.** Hermes's `delegate_task` spawns *in-process* children that share the parent's container. `islo use` spawns *isolated VMs* with their own kernel and an agent inside. Reach for islo when the work is heavy enough to deserve its own machine, parallel enough to deserve fan-out, cross-repo enough that one Hermes session shouldn't try, or **untrusted enough** that hardware isolation matters (running model-generated code, evaluating third-party agents, executing diffs from external contributors).
 
-**Platforms.** macOS, Linux, and WSL2 only. The CLI talks to the islo.dev API; the actual Kata Container runs on islo's infrastructure, so any laptop the CLI installs on can drive it.
+**Platforms.** macOS and Linux only (Windows users: run the CLI inside WSL2, which presents as Linux). The CLI talks to the islo.dev API; the actual Kata Container runs on islo's infrastructure, so any laptop the CLI installs on can drive it.
 
 ## Prerequisites
 
@@ -111,10 +112,13 @@ When the user says *"implement issue #42"*, *"fix this bug in repo X"*, or *"add
 ORG=incredibuild; REPO=ibguard; ISSUE_NUM=42
 TS=$(date +%s)
 SANDBOX="build-${REPO}-${ISSUE_NUM}-cursor-${TS}"
+BRANCH_NAME="feat/issue-${ISSUE_NUM}-${TS}"
+ISSUE_TITLE=$(gh issue view "$ISSUE_NUM" -R "$ORG/$REPO" --json title -q .title 2>/dev/null || echo "issue-${ISSUE_NUM}")
+BUILD_PROMPT="Implement issue #${ISSUE_NUM} (${ISSUE_TITLE}) on branch ${BRANCH_NAME}. Read the issue, explore the codebase, plan briefly, branch from default, implement in the repo's existing style, run tests, commit with explicit file paths, and open a PR with 'Closes #${ISSUE_NUM}'."
 
 # Pre-flight: existing PRs / branches for this issue
 gh pr list -R $ORG/$REPO --search "linked:$ORG/$REPO#$ISSUE_NUM" --json number,title,state,url
-gh api "repos/$ORG/$REPO/branches" --jq '.[].name' | grep -i "$ISSUE_NUM" || true
+gh api "repos/$ORG/$REPO/branches" --jq '.[].name' | grep -iE "(^|[^0-9])${ISSUE_NUM}([^0-9]|\$)" || true
 
 # Launch
 islo use "$SANDBOX" \
@@ -135,10 +139,27 @@ The `BUILD_PROMPT` should instruct the sandbox agent to: read the issue (`gh iss
 
 ```bash
 TIMEOUT=$(($(date +%s) + 1800))
+DELAY=15           # start small, grow toward 60s
+MAX_DELAY=60
 while [ $(date +%s) -lt $TIMEOUT ]; do
   PR=$(gh pr list -R $ORG/$REPO --head "$BRANCH_NAME" --json url -q '.[0].url' 2>/dev/null)
   [ -n "$PR" ] && { echo "PR: $PR"; break; }
-  sleep 30
+
+  # Bail out fast if the sandbox itself died.
+  STATE=$(islo status "$SANDBOX" --output json 2>/dev/null | jq -r '.state // empty')
+  if [ "$STATE" = "failed" ]; then
+    echo "sandbox $SANDBOX reported state=failed; aborting poll"; break
+  fi
+
+  # +/-20% jitter so parallel pollers don't synchronize.
+  JITTER=$(( (RANDOM % (DELAY * 2 / 5 + 1)) - (DELAY / 5) ))
+  SLEEP=$(( DELAY + JITTER ))
+  [ $SLEEP -lt 1 ] && SLEEP=1
+  sleep $SLEEP
+
+  # Exponential-ish backoff capped at MAX_DELAY.
+  DELAY=$(( DELAY * 2 ))
+  [ $DELAY -gt $MAX_DELAY ] && DELAY=$MAX_DELAY
 done
 ```
 
