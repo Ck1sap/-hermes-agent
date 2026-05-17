@@ -591,11 +591,11 @@ def _enforce_test_timeout():
     if sys.platform == "win32":
         yield
         return
-    old = signal.signal(signal.SIGALRM, _timeout_handler)
+    old = signal.signal(signal.SIGALRM, _timeout_handler)  # windows-footgun: ok
     signal.alarm(30)
     yield
     signal.alarm(0)
-    signal.signal(signal.SIGALRM, old)
+    signal.signal(signal.SIGALRM, old)  # windows-footgun: ok
 
 
 @pytest.fixture(autouse=True)
@@ -693,6 +693,7 @@ def _live_system_guard(request, monkeypatch):
 
     import os as _os
     import shlex as _shlex
+    import shutil as _shutil
     import subprocess as _subprocess
 
     test_pid = _os.getpid()
@@ -707,6 +708,7 @@ def _live_system_guard(request, monkeypatch):
     except Exception:
         _psutil = None
         _initial_children = set()
+    _spawned_children = set()
 
     def _is_own_subtree(pid: int) -> bool:
         # PID 0 means "our own process group"; -1 means "every process we
@@ -717,7 +719,7 @@ def _live_system_guard(request, monkeypatch):
             return True
         if pid < 0:
             return False
-        if pid == test_pid or pid in _initial_children:
+        if pid == test_pid or pid in _initial_children or pid in _spawned_children:
             return True
         if _psutil is None:
             return False
@@ -766,7 +768,7 @@ def _live_system_guard(request, monkeypatch):
                 return real_killpg(pgid, sig, *args, **kwargs)
             raise RuntimeError(
                 f"tests/conftest.py live-system guard: blocked "
-                f"os.killpg({pgid}, {sig}) — PGID is outside the test "
+                f"os.killpg({pgid}, {sig}) — PGID is outside the test "  # windows-footgun: ok
                 "process group. See _live_system_guard for the why."
             )
 
@@ -862,9 +864,24 @@ def _live_system_guard(request, monkeypatch):
                 "intentional."
             )
 
+    def _missing_systemctl_result(cmd):
+        cmd_str = _cmd_to_string(cmd)
+        if "systemctl" not in cmd_str or _shutil.which("systemctl") is not None:
+            return None
+        return _subprocess.CompletedProcess(
+            cmd,
+            127,
+            "",
+            "systemctl is not available on this system\n",
+        )
+
     def _wrap_subprocess(name, real):
         def _guarded(cmd, *args, **kwargs):
             _check_subprocess_cmd(name, cmd)
+            if name == "run":
+                missing_systemctl = _missing_systemctl_result(cmd)
+                if missing_systemctl is not None:
+                    return missing_systemctl
             return real(cmd, *args, **kwargs)
         _guarded.__name__ = f"_guarded_{name}"
         # Make the wrapper subscriptable like the wrapped callable when
@@ -884,6 +901,7 @@ def _live_system_guard(request, monkeypatch):
             def __init__(self, cmd, *args, **kwargs):
                 _check_subprocess_cmd("Popen", cmd)
                 super().__init__(cmd, *args, **kwargs)
+                _spawned_children.add(self.pid)
 
         _GuardedPopen.__name__ = "Popen"
         _GuardedPopen.__qualname__ = "Popen"
