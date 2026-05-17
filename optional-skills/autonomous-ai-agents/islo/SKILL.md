@@ -1,6 +1,6 @@
 ---
 name: islo
-description: "Delegate work to islo.dev — a secure sandbox CLI for AI-generated code. Each sandbox is a hardware-virtualized Kata Container running Cursor or Claude on a chosen GitHub repo. Use for autonomous build, code review, refinement, parallel planning, issue triage, and log analysis."
+description: "Delegate work to islo.dev — a secure sandbox CLI for AI-generated code. Each sandbox is a dedicated, hardware-isolated microVM running Cursor or Claude on a chosen GitHub repo. Use for autonomous build, code review, refinement, parallel planning, issue triage, and log analysis."
 version: 1.0.0
 author: Hermes Agent
 maintainer: islo-labs
@@ -8,7 +8,7 @@ license: MIT
 platforms: [linux, macos]
 metadata:
   hermes:
-    tags: [Coding-Agent, Sandbox, Kata-Containers, Cloud, PR-Automation, Code-Review, Cross-Repo, Cursor, Claude, Delegation, Security-Isolation]
+    tags: [Coding-Agent, Sandbox, microVM, Cloud, PR-Automation, Code-Review, Cross-Repo, Cursor, Claude, Delegation, Security-Isolation]
     homepage: https://islo.dev
     related_skills: [claude-code, codex, opencode, github-pr-workflow]
 prerequisites:
@@ -17,11 +17,11 @@ prerequisites:
 
 # islo.dev — Hermes Orchestration Guide
 
-[islo.dev](https://islo.dev) is a secure sandbox CLI for AI-generated code. Each `islo use` lease provisions a Kata Container VM (separate kernel, hardware isolation), clones a chosen GitHub repo into it, optionally starts a `claude` or `cursor` agent against a `--task`, and streams output back. The agent inside the sandbox can read, write, run shells, and open PRs — but it cannot exfiltrate credentials or escape the VM.
+[islo.dev](https://islo.dev) is a secure sandbox CLI for AI-generated code. Each `islo use` lease provisions a dedicated, hardware-isolated microVM ([per the islo docs](https://docs.islo.dev): *"Isolation | Hardware-level — dedicated microVM"*; the specific hypervisor is not publicly named), clones a chosen GitHub repo into it, optionally starts a `claude` or `cursor` agent against a `--task`, and streams output back. The agent inside the sandbox can read, write, run shells, and open PRs — but it cannot exfiltrate credentials or escape the VM.
 
-**Mental model.** Hermes's `delegate_task` spawns *in-process* children that share the parent's container. `islo use` spawns *isolated VMs* with their own kernel and an agent inside. Reach for islo when the work is heavy enough to deserve its own machine, parallel enough to deserve fan-out, cross-repo enough that one Hermes session shouldn't try, or **untrusted enough** that hardware isolation matters (running model-generated code, evaluating third-party agents, executing diffs from external contributors).
+**Mental model.** Hermes's `delegate_task` spawns *in-process* children that share the parent's container. `islo use` spawns *isolated microVMs* with their own kernel and an agent inside. Reach for islo when the work is heavy enough to deserve its own machine, parallel enough to deserve fan-out, cross-repo enough that one Hermes session shouldn't try, or **untrusted enough** that hardware isolation matters (running model-generated code, evaluating third-party agents, executing diffs from external contributors).
 
-**Platforms.** macOS and Linux only (Windows users: run the CLI inside WSL2, which presents as Linux). The CLI talks to the islo.dev API; the actual Kata Container runs on islo's infrastructure, so any laptop the CLI installs on can drive it.
+**Platforms.** macOS and Linux only (Windows users: run the CLI inside WSL2, which presents as Linux). The CLI talks to the islo.dev API; the actual microVM runs on islo's infrastructure, so any laptop the CLI installs on can drive it.
 
 ## Prerequisites
 
@@ -146,10 +146,13 @@ while [ $(date +%s) -lt $TIMEOUT ]; do
   [ -n "$PR" ] && { echo "PR: $PR"; break; }
 
   # Bail out fast if the sandbox itself died.
-  STATE=$(islo status "$SANDBOX" --output json 2>/dev/null | jq -r '.state // empty')
-  if [ "$STATE" = "failed" ]; then
-    echo "sandbox $SANDBOX reported state=failed; aborting poll"; break
-  fi
+  # The islo SandboxResponse schema names the field `status` (not `state`); valid
+  # values per `islo ls --status` filter are starting|running|paused|stopping|stopped|failed|deleted.
+  SANDBOX_STATUS=$(islo status "$SANDBOX" --output json 2>/dev/null | jq -r '.status // empty')
+  case "$SANDBOX_STATUS" in
+    failed|stopped|deleted)
+      echo "sandbox $SANDBOX reported status=$SANDBOX_STATUS; aborting poll"; break ;;
+  esac
 
   # +/-20% jitter so parallel pollers don't synchronize.
   JITTER=$(( (RANDOM % (DELAY * 2 / 5 + 1)) - (DELAY / 5) ))
@@ -225,7 +228,7 @@ Search the local install (`ls ~/.hermes/skills`, `ls $HERMES_INSTALL/optional-sk
 
 After every fan-out, Hermes reports back:
 
-- Sandbox name(s) and dashboard link(s): `https://app.islo.dev/sandboxes/$SANDBOX`
+- Sandbox name(s) and a link to the islo web dashboard (`https://app.islo.dev`) — the exact per-sandbox deep-link path is not documented in the public CLI docs, so report the dashboard root plus the sandbox name and let the user navigate.
 - What each sandbox is working on
 - PR URL(s) once available — or sandbox names + the `islo logs SANDBOX --type agent --tail 50` hint if the timeout fires
 
@@ -253,7 +256,7 @@ For long fan-outs from the messaging gateway, schedule a notification on PR crea
 - `github-pr-workflow` skill — PR mechanics that don't need a sandbox
 - Hermes `delegate_task` tool — in-process subagent fan-out (read-only investigation, planning)
 
-islo.dev's value over local-CLI delegation is *parallel cloud execution in hardware-isolated VMs with PRs as the return value*. Use local-CLI delegation when work is small, trusted, or read-only; use islo when the work is heavy, parallel, cross-repo, or needs Kata-Container isolation (running model-generated code, evaluating untrusted contributors, executing third-party diffs).
+islo.dev's value over local-CLI delegation is *parallel cloud execution in hardware-isolated microVMs with PRs as the return value*. Use local-CLI delegation when work is small, trusted, or read-only; use islo when the work is heavy, parallel, cross-repo, or needs microVM-grade hardware isolation (running model-generated code, evaluating untrusted contributors, executing third-party diffs).
 
 ## Self-documentation hook
 
