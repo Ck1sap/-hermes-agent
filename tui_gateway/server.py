@@ -772,6 +772,15 @@ def resolve_skin() -> dict:
         return {}
 
 
+def resolve_language() -> str:
+    """返回 TUI 应使用的语言代码。优先级：HERMES_LANGUAGE 环境变量 > display.language 配置 > 'en' 默认值。"""
+    try:
+        from agent.i18n import get_language
+        return get_language()
+    except Exception:
+        return "en"
+
+
 def _resolve_model() -> str:
     env = (
         os.environ.get("HERMES_MODEL", "")
@@ -5244,22 +5253,22 @@ def _(rid, params: dict) -> dict:
             {
                 "text": "/compact",
                 "display": "/compact",
-                "meta": "Toggle compact display mode",
+                "meta": "切换紧凑显示模式",
             },
             {
                 "text": "/details",
                 "display": "/details",
-                "meta": "Control agent detail visibility",
+                "meta": "控制 Agent 详情可见性",
             },
             {
                 "text": "/logs",
                 "display": "/logs",
-                "meta": "Show recent gateway log lines",
+                "meta": "显示最近的网关日志",
             },
             {
                 "text": "/mouse",
                 "display": "/mouse",
-                "meta": "Toggle mouse/wheel tracking [on|off|toggle]",
+                "meta": "切换鼠标/滚轮追踪 [on|off|toggle]",
             },
         ]
         for extra in extras:

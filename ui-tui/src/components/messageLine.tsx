@@ -1,6 +1,7 @@
 import { Ansi, Box, NoSelect, Text } from '@hermes/ink'
 import { memo, useState } from 'react'
 
+import { useI18n } from '../i18n.js'
 import { LONG_MSG } from '../config/limits.js'
 import { sectionMode } from '../domain/details.js'
 import { userDisplay } from '../domain/messages.js'
@@ -37,6 +38,7 @@ export const MessageLine = memo(function MessageLine({
   t,
   tools = []
 }: MessageLineProps) {
+  const { t: ti } = useI18n()
   // Per-section overrides win over the global mode, so resolve each section
   // we might consume here once and gate visibility on the *content-bearing*
   // sections only — never on the global mode.  A `trail` message feeds Tool
@@ -85,7 +87,7 @@ export const MessageLine = memo(function MessageLine({
   if (msg.role === 'tool') {
     const maxChars = Math.max(24, cols - 14)
     const stripped = hasAnsi(msg.text) ? stripAnsi(msg.text) : msg.text
-    const preview = compactPreview(stripped, maxChars) || '(empty tool result)'
+    const preview = compactPreview(stripped, maxChars) || ti('transcript.emptyToolResult')
 
     return (
       <Box alignSelf="flex-start" borderColor={t.color.muted} borderStyle="round" marginLeft={3} paddingX={1}>
@@ -117,7 +119,7 @@ export const MessageLine = memo(function MessageLine({
     // MUST come before the hasAnsi check — system messages from the backend
     // contain Rich markup escape codes that would otherwise hit <Ansi> full render.
     if (systemIsLong) {
-      const firstLine = (msg.text.split('\n')[0] ?? '').trim().slice(0, 120) || '(system message)'
+      const firstLine = (msg.text.split('\n')[0] ?? '').trim().slice(0, 120) || ti('transcript.systemMsgFallback')
 
       return (
         <Box flexDirection="column">
@@ -126,7 +128,7 @@ export const MessageLine = memo(function MessageLine({
             <Text color={t.color.muted}>{firstLine}</Text>
             <Text color={t.color.muted} dimColor>
               {' — '}
-              {msg.text.length.toLocaleString()} chars
+              {msg.text.length.toLocaleString()} {ti('common.chars')}
             </Text>
           </Box>
           {systemOpen && <Ansi>{msg.text}</Ansi>}
@@ -152,13 +154,13 @@ export const MessageLine = memo(function MessageLine({
     }
 
     if (msg.role === 'user' && msg.text.length > LONG_MSG && isPasteBackedText(msg.text)) {
-      const [head, ...rest] = userDisplay(msg.text).split('[long message]')
+      const [head, ...rest] = userDisplay(msg.text).split(ti('transcript.longMessage'))
 
       return (
         <Text color={body}>
           {head}
           <Text color={t.color.muted} dimColor>
-            [long message]
+            {ti('transcript.longMessage')}
           </Text>
           {rest.join('')}
         </Text>
