@@ -4467,6 +4467,12 @@ class AIAgent:
                     finally:
                         clear_thread_tool_whitelist()
 
+                    # Snapshot review actions before teardown. close() is
+                    # allowed to clean per-session state, but the user-visible
+                    # self-improvement summary still needs the completed
+                    # review agent's tool results.
+                    review_messages = list(getattr(review_agent, "_session_messages", []))
+
                     # Tear down memory providers while stdout is still
                     # redirected so background thread teardown (Honcho flush,
                     # Hindsight sync, etc.) stays silent.  The finally block
@@ -4479,7 +4485,6 @@ class AIAgent:
                         review_agent.close()
                     except Exception:
                         pass
-                    review_messages = list(getattr(review_agent, "_session_messages", []))
                     review_agent = None
 
                 # Scan the review agent's messages for successful tool actions
