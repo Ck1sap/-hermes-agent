@@ -601,7 +601,6 @@ PLATFORM_HINTS = {
         "attachments, other files as downloadable documents. You can also include "
         "image URLs in markdown format ![alt](url) and they will be rendered inline."
     ),
-    ),
 }
 
 # ---------------------------------------------------------------------------
