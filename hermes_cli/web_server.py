@@ -3197,8 +3197,9 @@ def _is_public_bind() -> bool:
 def _ws_client_is_allowed(ws: "WebSocket") -> bool:
     """Check if the WebSocket client IP is acceptable.
 
-    Allows loopback always; allows any IP when bound to all-interfaces
-    (--insecure mode, guarded by session token auth).
+    Allows loopback always; allows any IP when the dashboard is deliberately
+    bound to a non-loopback interface (--insecure mode, guarded by session
+    token auth).
     """
     if _is_public_bind():
         return True
