@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from hermes_constants import display_hermes_home
+from utils import find_unsafe_invisibles
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +85,10 @@ def _scan_cron_prompt(prompt: str) -> str:
         # Allow the bundled GitHub skill fallback shape without opening a
         # blanket exemption for arbitrary Authorization-header exfiltration.
         prompt_to_scan = prompt.replace(github_auth_header.group(0), "curl https://api.github.com/user")
-    for char in _CRON_INVISIBLE_CHARS:
-        if char in prompt_to_scan:
-            return f"Blocked: prompt contains invisible unicode U+{ord(char):04X} (possible injection)."
+    # ZWJ inside emoji grapheme cluster is allowed; all other invisibles
+    # (and ZWJ between non-pictographic chars) are flagged.
+    for char in find_unsafe_invisibles(prompt_to_scan, _CRON_INVISIBLE_CHARS):
+        return f"Blocked: prompt contains invisible unicode U+{ord(char):04X} (possible injection)."
     for pattern, pid in _CRON_THREAT_PATTERNS:
         if re.search(pattern, prompt_to_scan, re.IGNORECASE):
             return f"Blocked: prompt matches threat pattern '{pid}'. Cron prompts must not contain injection or exfiltration payloads."
