@@ -24,7 +24,7 @@ pip install -e ".[dev]"
 playwright install chromium
 ```
 
-UI tests require the dashboard running on `127.0.0.1:9119` (e.g. `hermes dashboard`).
+UI tests are self-contained: `tests/web/models/conftest.py` boots an isolated dashboard on a dynamic port and tears it down automatically. No manually running dashboard is needed.
 
 ## Project Structure
 

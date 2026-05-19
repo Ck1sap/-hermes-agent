@@ -1157,7 +1157,7 @@ def set_model_fallbacks(body: FallbackProvidersUpdate):
     cleaned: List[Dict[str, Any]] = []
     for entry in body.fallbacks:
         if not isinstance(entry, dict):
-            continue
+            raise HTTPException(status_code=400, detail="each fallback entry must be an object")
         provider = str(entry.get("provider") or "").strip()
         model = str(entry.get("model") or "").strip()
         if not provider or not model:

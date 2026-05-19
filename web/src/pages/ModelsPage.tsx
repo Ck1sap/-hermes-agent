@@ -16,6 +16,7 @@ import { api } from "@/lib/api";
 import type {
   AuxiliaryModelsResponse,
   AuxiliaryTaskAssignment,
+  FallbackEntry,
   ModelsAnalyticsModelEntry,
   ModelsAnalyticsResponse,
 } from "@/lib/api";
@@ -359,10 +360,9 @@ export default function ModelsPage() {
   const defaultTab = getTabFromQuery(searchParams);
   const [activeTab, setActiveTab] = useState(defaultTab);
 
-  // Sync active tab with URL query param changes
+  // Sync active tab with URL query param changes (resets to default when param absent/invalid)
   useEffect(() => {
-    const tab = searchParams.get("tab");
-    if (tab && VALID_TABS.has(tab)) setActiveTab(tab);
+    setActiveTab(getTabFromQuery(searchParams));
   }, [searchParams]);
 
   const [days, setDays] = useState(30);
@@ -377,8 +377,8 @@ export default function ModelsPage() {
 
   // Settings panel state
   const [picker, setPicker] = useState<PickerTarget | null>(null);
-  const [fallbacks, setFallbacks] = useState<{ provider: string; model: string; base_url?: string }[]>([]);
-  const fallbacksRef = useRef<{ provider: string; model: string; base_url?: string }[]>([]);
+  const [fallbacks, setFallbacks] = useState<FallbackEntry[]>([]);
+  const fallbacksRef = useRef<FallbackEntry[]>([]);
   const [fallbackLoading, setFallbackLoading] = useState(false);
   const [fallbackBusy, setFallbackBusy] = useState(false);
   const [fallbackError, setFallbackError] = useState<string | null>(null);
@@ -386,7 +386,7 @@ export default function ModelsPage() {
 
   useEffect(() => {
     setFallbackLoading(true);
-    api.getConfiguredModels().then((cfg) => { fallbacksRef.current = cfg.fallbacks; setFallbacks(cfg.fallbacks); }).catch(() => {}).finally(() => setFallbackLoading(false));
+    api.getConfiguredModels().then((cfg) => { fallbacksRef.current = cfg.fallbacks; setFallbacks(cfg.fallbacks); }).catch((e) => { setFallbackError(e instanceof Error ? e.message : String(e)); }).finally(() => setFallbackLoading(false));
   }, []);
 
   useEffect(() => {
@@ -401,40 +401,56 @@ export default function ModelsPage() {
 
   const applyAssignment = async ({ scope, task, provider, model }: { scope: "main" | "auxiliary"; task: string; provider: string; model: string }) => {
     await api.setModelAssignment({ scope, task, provider, model });
-    setSaveKey((k) => k + 1);
+    onAssigned();
   };
 
   const moveFallback = async (from: number, to: number) => {
-    const next = [...fallbacksRef.current];
+    const prev = fallbacksRef.current;
+    const next = [...prev];
     const [item] = next.splice(from, 1);
     if (!item) return;
     next.splice(to, 0, item);
     fallbacksRef.current = next;
     setFallbacks(next);
-    // Auto-save on reorder so changes persist immediately
     setFallbackBusy(true); setFallbackError(null);
     try { await api.setFallbackChain(next); setSaveKey((k) => k + 1); }
-    catch (e) { setFallbackError(e instanceof Error ? e.message : String(e)); }
+    catch (e) {
+      // Rollback optimistic update on failure
+      fallbacksRef.current = prev;
+      setFallbacks(prev);
+      setFallbackError(e instanceof Error ? e.message : String(e));
+    }
     finally { setFallbackBusy(false); }
   };
 
   const addFallback = async ({ provider, model }: { provider: string; model: string }) => {
-    const next = [...fallbacksRef.current, { provider, model }];
+    const prev = fallbacksRef.current;
+    const next = [...prev, { provider, model }];
     fallbacksRef.current = next;
     setFallbacks(next);
     setPickerFallback(null);
+    setFallbackBusy(true); setFallbackError(null);
+    try { await api.setFallbackChain(next); setSaveKey((k) => k + 1); }
+    catch (e) {
+      fallbacksRef.current = prev;
+      setFallbacks(prev);
+      setFallbackError(e instanceof Error ? e.message : String(e));
+    }
+    finally { setFallbackBusy(false); }
   };
 
-  const removeFallback = (idx: number) => {
-    const next = fallbacksRef.current.filter((_, i) => i !== idx);
+  const removeFallback = async (idx: number) => {
+    const prev = fallbacksRef.current;
+    const next = prev.filter((_, i) => i !== idx);
     fallbacksRef.current = next;
     setFallbacks(next);
-  };
-
-  const saveFallbacks = async () => {
     setFallbackBusy(true); setFallbackError(null);
-    try { await api.setFallbackChain(fallbacksRef.current); setSaveKey((k) => k + 1); }
-    catch (e) { setFallbackError(e instanceof Error ? e.message : String(e)); }
+    try { await api.setFallbackChain(next); setSaveKey((k) => k + 1); }
+    catch (e) {
+      fallbacksRef.current = prev;
+      setFallbacks(prev);
+      setFallbackError(e instanceof Error ? e.message : String(e));
+    }
     finally { setFallbackBusy(false); }
   };
 
@@ -553,7 +569,6 @@ export default function ModelsPage() {
                       </div>
                       <div className="flex items-center gap-1.5">
                         <Button size="sm" outlined onClick={() => setPickerFallback({ kind: "fallback" })} disabled={fallbackBusy} className="text-xs" data-testid="fallback-add-button">Add</Button>
-                        <Button size="sm" outlined onClick={saveFallbacks} disabled={fallbackBusy} className="text-xs" data-testid="fallback-save-button" prefix={fallbackBusy ? <Spinner /> : null}>Save</Button>
                       </div>
                     </div>
                     {fallbackLoading && <div className="flex items-center justify-center py-4"><Spinner className="text-xs text-muted-foreground" /></div>}
@@ -567,16 +582,16 @@ export default function ModelsPage() {
                             <span className="text-xs text-muted-foreground/50 w-6 font-mono">{idx + 1}</span>
                             <span className="text-xs font-mono flex-1 truncate">{fb.provider} · {fb.model}</span>
                             <div className="flex items-center gap-1">
-                              <button type="button" disabled={idx === 0} onClick={() => idx > 0 && moveFallback(idx, idx - 1)} className="flex items-center gap-1 px-2 py-1 text-xs bg-muted hover:bg-muted/80 border border-border rounded disabled:opacity-30 disabled:cursor-not-allowed transition-colors" aria-label="Move up" data-testid={`fallback-move-up-${idx}`}>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
+                              <button type="button" disabled={fallbackBusy || idx === 0} onClick={() => idx > 0 && moveFallback(idx, idx - 1)} className="flex items-center gap-1 px-2 py-1 text-xs bg-muted hover:bg-muted/80 border border-border rounded disabled:opacity-30 disabled:cursor-not-allowed transition-colors" aria-label="Move up" data-testid={`fallback-move-up-${idx}`}>
+                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
                                 <span className="hidden sm:inline">Up</span>
                               </button>
-                              <button type="button" disabled={idx === fallbacks.length - 1} onClick={() => idx < fallbacks.length - 1 && moveFallback(idx, idx + 1)} className="flex items-center gap-1 px-2 py-1 text-xs bg-muted hover:bg-muted/80 border border-border rounded disabled:opacity-30 disabled:cursor-not-allowed transition-colors" aria-label="Move down" data-testid={`fallback-move-down-${idx}`}>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                              <button type="button" disabled={fallbackBusy || idx === fallbacks.length - 1} onClick={() => idx < fallbacks.length - 1 && moveFallback(idx, idx + 1)} className="flex items-center gap-1 px-2 py-1 text-xs bg-muted hover:bg-muted/80 border border-border rounded disabled:opacity-30 disabled:cursor-not-allowed transition-colors" aria-label="Move down" data-testid={`fallback-move-down-${idx}`}>
+                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                                 <span className="hidden sm:inline">Down</span>
                               </button>
-                              <button type="button" onClick={() => removeFallback(idx)} className="flex items-center gap-1 px-2 py-1 text-xs bg-destructive/10 hover:bg-destructive/20 border border-destructive/20 text-destructive rounded transition-colors" aria-label="Remove" data-testid={`fallback-remove-${idx}`}>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                              <button type="button" disabled={fallbackBusy} onClick={() => removeFallback(idx)} className="flex items-center gap-1 px-2 py-1 text-xs bg-destructive/10 hover:bg-destructive/20 border border-destructive/20 text-destructive rounded disabled:opacity-30 disabled:cursor-not-allowed transition-colors" aria-label="Remove" data-testid={`fallback-remove-${idx}`}>
+                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                                 <span className="hidden sm:inline">Remove</span>
                               </button>
                             </div>

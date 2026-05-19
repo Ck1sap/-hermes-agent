@@ -100,18 +100,12 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getConfiguredModels: () =>
-    fetchJSON<ConfiguredModelsResponse>("/api/model/configured"),
-  setFallbackChain: (fallbacks: { provider: string; model: string; base_url?: string }[]) =>
+    fetchJSON<FallbacksResponse>("/api/model/fallbacks"),
+  setFallbackChain: (fallbacks: FallbackEntry[]) =>
     fetchJSON<SetFallbacksResponse>("/api/model/fallbacks", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fallbacks }),
-    }),
-  registerModel: (body: { provider: string; model: string; capabilities?: Record<string, unknown> }) =>
-    fetchJSON<RegisterModelResponse>("/api/model/register", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
     }),
   saveConfig: (config: Record<string, unknown>) =>
     fetchJSON<{ ok: boolean }>("/api/config", {
@@ -685,20 +679,21 @@ export interface ModelInfo {
   capabilities?: Record<string, unknown>;
 }
 
-export interface ConfiguredModelsResponse {
-  main: ModelInfo | null;
-  fallbacks: ModelInfo[];
-  auxiliary: AuxiliaryTaskAssignment[];
+export interface FallbackEntry {
+  provider: string;
+  model: string;
+  base_url?: string;
+  api_mode?: string;
+}
+
+/** Response type for GET /api/model/fallbacks */
+export interface FallbacksResponse {
+  fallbacks: FallbackEntry[];
 }
 
 export interface SetFallbacksResponse {
   ok: boolean;
-  fallbacks: ModelInfo[];
-}
-
-export interface RegisterModelResponse {
-  ok: boolean;
-  id: string;
+  fallbacks: FallbackEntry[];
 }
 
 // ── OAuth provider types ────────────────────────────────────────────────
