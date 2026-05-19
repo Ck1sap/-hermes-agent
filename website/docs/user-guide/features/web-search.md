@@ -25,7 +25,7 @@ Both are configured through a single backend selection. Providers are chosen via
 | **Tavily** | `TAVILY_API_KEY` | ✔ | ✔ | ✔ | 1 000 searches/mo |
 | **Exa** | `EXA_API_KEY` | ✔ | ✔ | — | 1 000 searches/mo |
 | **Parallel** | `PARALLEL_API_KEY` | ✔ | ✔ | — | Paid |
-| **Gemini** | `GEMINI_API_KEY` | ✔ | ✔ | — | ✔ Free tier available |
+| **Gemini** | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | ✔ | ✔ | — | ✔ Free tier available |
 
 Brave Search and DDGS are **search-only** — pair either with Firecrawl/Tavily/Exa/Parallel when you also need `web_extract`. DDGS uses the [`ddgs` Python package](https://pypi.org/project/ddgs/) under the hood; if it isn't already installed, run `pip install ddgs` (or let Hermes lazy-install it on first use).
 
@@ -281,7 +281,8 @@ Google Search Grounding via the Gemini API. This provides high-quality web searc
 ```bash
 # ~/.hermes/.env
 GEMINI_API_KEY=your-gemini-key-here
-# or GOOGLE_API_KEY
+# or
+# GOOGLE_API_KEY=your-google-key-here
 ```
 
 Get a key at [Google AI Studio](https://aistudio.google.com/app/apikey). Both `GEMINI_API_KEY` and `GOOGLE_API_KEY` are supported.
