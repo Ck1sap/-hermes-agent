@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+np = pytest.importorskip("numpy")
+
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
