@@ -1361,9 +1361,11 @@ class SessionStore:
                     "using JSONL (legacy session not yet fully migrated)",
                     session_id, len(jsonl_messages), len(db_messages),
                 )
-            return jsonl_messages
+            from agent.resume_history import sanitize_resumed_conversation_history
+            return sanitize_resumed_conversation_history(jsonl_messages)
 
-        return db_messages
+        from agent.resume_history import sanitize_resumed_conversation_history
+        return sanitize_resumed_conversation_history(db_messages)
 
 
 def build_session_context(
