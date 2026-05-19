@@ -1310,6 +1310,7 @@ def _validate_gateway_config(config: "GatewayConfig") -> None:
         telegram_cfg.extra["topic_profiles"] = normalize_topic_profile_routes(
             telegram_cfg.extra,
             hermes_home=get_hermes_home(),
+            require_identity=True,
         )
 
 

@@ -805,6 +805,7 @@ from gateway.config import (
     GatewayConfig,
     HomeChannel,
     PlatformConfig,
+    _validate_gateway_config,
     load_gateway_config,
 )
 from gateway.session import (
@@ -2004,13 +2005,6 @@ class GatewayRunner:
             raw_thread_id = getattr(raw_message, "message_thread_id", None)
             if raw_thread_id is not None:
                 thread_id_s = str(raw_thread_id)
-            else:
-                raw_chat = getattr(raw_message, "chat", None)
-                if (
-                    getattr(source, "chat_type", None) == "group"
-                    and getattr(raw_chat, "is_forum", False)
-                ):
-                    thread_id_s = "1"
             if thread_id_s:
                 source.thread_id = thread_id_s
 
@@ -2269,44 +2263,48 @@ class GatewayRunner:
         if not profile or profile == "default":
             return None
         try:
-            from hermes_cli.profiles import get_profile_dir, profile_exists, validate_profile_name
+            from hermes_cli.profiles import (
+                get_profile_dir,
+                profile_exists,
+                validate_profile_identity,
+                validate_profile_name,
+            )
             validate_profile_name(profile)
         except Exception as exc:
             raise TopicProfileRoutingError(
                 f"Invalid routed Hermes profile name: {profile!r}"
             ) from exc
 
+        safe_root = None
+        try:
+            platform_cfg = self.config.platforms.get(source.platform)
+            if platform_cfg:
+                safe_root_raw = platform_cfg.extra.get("topic_profiles_safe_root")
+                if safe_root_raw:
+                    safe_root = Path(str(safe_root_raw)).expanduser()
+                    if not safe_root.is_absolute():
+                        gateway_home = None
+                        try:
+                            sessions_dir = getattr(getattr(self, "session_store", None), "sessions_dir", None)
+                            if sessions_dir is not None:
+                                gateway_home = Path(sessions_dir).parent
+                        except Exception:
+                            gateway_home = None
+                        safe_root = (gateway_home or _hermes_home) / safe_root
+                    safe_root = safe_root.resolve(strict=False)
+        except Exception:
+            safe_root = None
+        if safe_root is None:
+            raise TopicProfileRoutingError(
+                "Routed topic profiles require telegram.topic_profiles_safe_root"
+            )
+        if safe_root == (Path.home() / ".hermes").resolve(strict=False):
+            raise TopicProfileRoutingError(
+                "telegram.topic_profiles_safe_root must not be ~/.hermes"
+            )
+
         explicit = getattr(source, "agent_hermes_home", None)
         if explicit:
-            safe_root = None
-            try:
-                platform_cfg = self.config.platforms.get(source.platform)
-                if platform_cfg:
-                    safe_root_raw = platform_cfg.extra.get("topic_profiles_safe_root")
-                    if safe_root_raw:
-                        safe_root = Path(str(safe_root_raw)).expanduser()
-                        if not safe_root.is_absolute():
-                            gateway_home = None
-                            try:
-                                sessions_dir = getattr(getattr(self, "session_store", None), "sessions_dir", None)
-                                if sessions_dir is not None:
-                                    gateway_home = Path(sessions_dir).parent
-                            except Exception:
-                                gateway_home = None
-                            safe_root = (gateway_home or _hermes_home) / safe_root
-                        safe_root = safe_root.resolve(strict=False)
-            except Exception:
-                safe_root = None
-
-            if safe_root is None:
-                raise TopicProfileRoutingError(
-                    "Explicit routed profile_home requires "
-                    "telegram.topic_profiles_safe_root"
-                )
-            if safe_root == (Path.home() / ".hermes").resolve(strict=False):
-                raise TopicProfileRoutingError(
-                    "telegram.topic_profiles_safe_root must not be ~/.hermes"
-                )
             explicit_path = Path(str(explicit)).expanduser()
             if not explicit_path.is_absolute():
                 explicit_path = safe_root / explicit_path
@@ -2330,6 +2328,12 @@ class GatewayRunner:
                 raise TopicProfileRoutingError(
                     f"Routed Hermes profile home does not exist for {profile}: {resolved}"
                 )
+            try:
+                validate_profile_identity(profile, resolved, safe_root)
+            except Exception as exc:
+                raise TopicProfileRoutingError(
+                    f"Routed Hermes profile identity failed for {profile}: {exc}"
+                ) from exc
             return resolved
 
         if not profile_exists(profile):
@@ -2338,7 +2342,20 @@ class GatewayRunner:
                 "Create it with `hermes profile create` or configure a safe profile_home."
             )
 
-        return get_profile_dir(profile)
+        resolved = get_profile_dir(profile).resolve(strict=False)
+        try:
+            resolved.relative_to(safe_root)
+        except Exception as exc:
+            raise TopicProfileRoutingError(
+                f"Routed Hermes profile home for {profile} is outside topic_profiles_safe_root"
+            ) from exc
+        try:
+            validate_profile_identity(profile, resolved, safe_root)
+        except Exception as exc:
+            raise TopicProfileRoutingError(
+                f"Routed Hermes profile identity failed for {profile}: {exc}"
+            ) from exc
+        return resolved
 
     def _session_store_for_source(self, source: SessionSource):
         profile_home = self._profile_home_for_source(source)
@@ -2372,6 +2389,14 @@ class GatewayRunner:
                 f"Routed Hermes profile session DB is unavailable for {profile_home}"
             )
         return getattr(self, "_session_db", None)
+
+    def _runtime_env_for_profile_home(self, profile_home: Path) -> dict:
+        """Read profile-local runtime env and mark auth fallbacks as forbidden."""
+        from hermes_cli.env_loader import read_hermes_dotenv_values
+        runtime_env = read_hermes_dotenv_values(hermes_home=profile_home)
+        runtime_env["HERMES_PROFILE_STRICT_AUTH"] = "1"
+        runtime_env["HERMES_HOME"] = str(profile_home)
+        return runtime_env
 
     def _set_command_hermes_home_for_source(self, source: SessionSource):
         """Install the routed profile HERMES_HOME for gateway-handled commands."""
@@ -2579,8 +2604,7 @@ class GatewayRunner:
             try:
                 profile_home = self._profile_home_for_source(source)
                 if profile_home is not None:
-                    from hermes_cli.env_loader import read_hermes_dotenv_values
-                    runtime_env = read_hermes_dotenv_values(hermes_home=profile_home)
+                    runtime_env = self._runtime_env_for_profile_home(profile_home)
             except TopicProfileRoutingError:
                 raise
             except Exception as exc:
@@ -8684,8 +8708,7 @@ class GatewayRunner:
                 _hyg_data = _load_gateway_config()
                 if _profile_home is not None:
                     try:
-                        from hermes_cli.env_loader import read_hermes_dotenv_values
-                        _hyg_runtime_env = read_hermes_dotenv_values(hermes_home=_profile_home)
+                        _hyg_runtime_env = self._runtime_env_for_profile_home(_profile_home)
                     except Exception as exc:
                         logger.debug("Could not read routed profile .env for session hygiene: %s", exc)
                         _hyg_runtime_env = {}
@@ -9538,8 +9561,7 @@ class GatewayRunner:
             profile_home = self._profile_home_for_source(source)
             if profile_home is not None:
                 try:
-                    from hermes_cli.env_loader import read_hermes_dotenv_values
-                    runtime_env = read_hermes_dotenv_values(hermes_home=profile_home)
+                    runtime_env = self._runtime_env_for_profile_home(profile_home)
                 except Exception as exc:
                     logger.debug(
                         "Could not read routed profile runtime env for session info: %s",
@@ -10188,6 +10210,7 @@ class GatewayRunner:
                 message_id=str(source.message_id) if source and source.message_id else "",
                 agent_profile=str(getattr(source, "agent_profile", None) or "") if source else "",
                 agent_hermes_home=self._resolved_agent_hermes_home_for_source(source) if source else "",
+                profile_strict_auth="1" if source and getattr(source, "agent_profile", None) else "",
             )
             running_processes = [
                 p for p in process_registry.list_sessions()
@@ -10212,9 +10235,7 @@ class GatewayRunner:
             task_home = str(getattr(task, "_hermes_agent_hermes_home", "") or "")
             if current_profile or current_home:
                 if current_home:
-                    return task_home == current_home or (
-                        not task_home and bool(current_profile) and task_profile == current_profile
-                    )
+                    return task_home == current_home
                 return bool(current_profile) and task_profile == current_profile
             return not bool(task_profile or task_home)
 
@@ -12204,6 +12225,7 @@ class GatewayRunner:
                     session_id=task_id,
                     agent_profile=str(getattr(source, "agent_profile", None) or ""),
                     agent_hermes_home=str(_profile_home or getattr(source, "agent_hermes_home", None) or ""),
+                    profile_strict_auth="1" if getattr(source, "agent_profile", None) else "",
                 )
             except Exception:
                 _session_env_tokens = []
@@ -12212,8 +12234,7 @@ class GatewayRunner:
             runtime_env = None
             if _profile_home is not None:
                 try:
-                    from hermes_cli.env_loader import read_hermes_dotenv_values
-                    runtime_env = read_hermes_dotenv_values(hermes_home=_profile_home)
+                    runtime_env = self._runtime_env_for_profile_home(_profile_home)
                 except Exception as exc:
                     logger.debug("Could not read routed profile .env from %s: %s", _profile_home, exc)
                     runtime_env = {}
@@ -12797,6 +12818,8 @@ class GatewayRunner:
             session_key = self._session_key_for_source(source)
             profile_home = self._profile_home_for_source(source)
             profile_home_token = None
+            runtime_env_token = None
+            session_env_tokens = []
             tmp_agent = None
             try:
                 if profile_home is not None:
@@ -12809,11 +12832,35 @@ class GatewayRunner:
                 runtime_env = None
                 if profile_home is not None:
                     try:
-                        from hermes_cli.env_loader import read_hermes_dotenv_values
-                        runtime_env = read_hermes_dotenv_values(hermes_home=profile_home)
+                        runtime_env = self._runtime_env_for_profile_home(profile_home)
                     except Exception as exc:
                         logger.debug("Could not read routed profile .env for /compress: %s", exc)
                         runtime_env = {}
+                    try:
+                        from gateway.session_context import (
+                            clear_runtime_env,
+                            clear_session_vars,
+                            set_runtime_env,
+                            set_session_vars,
+                        )
+                        session_env_tokens = set_session_vars(
+                            platform=source.platform.value if source and source.platform else "",
+                            chat_id=getattr(source, "chat_id", "") or "",
+                            chat_name=getattr(source, "chat_name", "") or "",
+                            thread_id=getattr(source, "thread_id", "") or "",
+                            user_id=getattr(source, "user_id", "") or "",
+                            user_name=getattr(source, "user_name", "") or "",
+                            session_key=session_key or "",
+                            message_id=getattr(event, "message_id", "") or "",
+                            session_id=getattr(session_entry, "session_id", "") or "",
+                            agent_profile=getattr(source, "agent_profile", "") or "",
+                            agent_hermes_home=str(profile_home),
+                            profile_strict_auth="1",
+                        )
+                        runtime_env_token = set_runtime_env(runtime_env)
+                    except Exception:
+                        session_env_tokens = []
+                        runtime_env_token = None
                 model, runtime_kwargs = self._resolve_session_agent_runtime(
                     source=source,
                     session_key=session_key,
@@ -12929,6 +12976,16 @@ class GatewayRunner:
                 self._evict_cached_agent(session_key)
                 if tmp_agent is not None:
                     self._cleanup_agent_resources(tmp_agent)
+                if runtime_env_token is not None:
+                    try:
+                        clear_runtime_env(runtime_env_token)
+                    except Exception:
+                        pass
+                if session_env_tokens:
+                    try:
+                        clear_session_vars(session_env_tokens)
+                    except Exception:
+                        pass
                 if profile_home_token is not None:
                     reset_hermes_home_override(profile_home_token)
             lines = [f"🗜️ {summary['headline']}"]
@@ -15131,6 +15188,7 @@ class GatewayRunner:
             session_id=context.session_id or "",
             agent_profile=str(getattr(context.source, "agent_profile", None) or ""),
             agent_hermes_home=self._resolved_agent_hermes_home_for_source(context.source),
+            profile_strict_auth="1" if getattr(context.source, "agent_profile", None) else "",
         )
 
     def _clear_session_env(self, tokens: list) -> None:
@@ -17272,8 +17330,7 @@ class GatewayRunner:
             runtime_env = None
             if _profile_home is not None:
                 try:
-                    from hermes_cli.env_loader import read_hermes_dotenv_values
-                    runtime_env = read_hermes_dotenv_values(hermes_home=_profile_home)
+                    runtime_env = self._runtime_env_for_profile_home(_profile_home)
                 except Exception as exc:
                     logger.debug("Could not read routed profile .env from %s: %s", _profile_home, exc)
                     runtime_env = {}
@@ -19358,6 +19415,16 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     return True
 
 
+def _load_gateway_config_from_file(path: str | Path) -> GatewayConfig:
+    import yaml
+
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    config = GatewayConfig.from_dict(data)
+    _validate_gateway_config(config)
+    return config
+
+
 def main():
     """CLI entry point for the gateway."""
     # Force UTF-8 stdio on Windows — gateway logs and startup banner would
@@ -19378,10 +19445,7 @@ def main():
     
     config = None
     if args.config:
-        import yaml
-        with open(args.config, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-            config = GatewayConfig.from_dict(data)
+        config = _load_gateway_config_from_file(args.config)
     
     # Run the gateway - exit with code 1 if no platforms connected,
     # so systemd Restart=on-failure will retry on transient errors (e.g. DNS)

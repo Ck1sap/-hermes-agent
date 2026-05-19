@@ -929,7 +929,7 @@ class ProcessRegistry:
         if is_routed:
             if active_home:
                 return bool(session_home and session_home == active_home)
-            return bool(active_profile and session_profile == active_profile)
+            return False
         return not bool(session_home or session_profile)
 
     def _get_for_current_scope(self, session_id: str) -> Optional[ProcessSession]:
@@ -1483,27 +1483,30 @@ class ProcessRegistry:
             alive = self._is_host_pid_alive(pid)
 
             if alive:
+                raw_agent_profile = str(entry.get("agent_profile", "") or "").strip()
+                raw_agent_home = str(entry.get("agent_hermes_home", "") or "").strip()
+                legacy_profile_without_home = bool(raw_agent_profile and not raw_agent_home)
                 session = ProcessSession(
                     id=entry["session_id"],
                     command=entry.get("command", "unknown"),
                     task_id=entry.get("task_id", ""),
                     session_key=entry.get("session_key", ""),
-                    agent_profile=entry.get("agent_profile", ""),
-                    agent_hermes_home=entry.get("agent_hermes_home", ""),
+                    agent_profile="" if legacy_profile_without_home else raw_agent_profile,
+                    agent_hermes_home=raw_agent_home,
                     pid=pid,
                     pid_scope=pid_scope,
                     cwd=entry.get("cwd"),
                     started_at=entry.get("started_at", time.time()),
                     detached=True,  # Can't read output, but can report status + kill
-                    watcher_platform=entry.get("watcher_platform", ""),
-                    watcher_chat_id=entry.get("watcher_chat_id", ""),
-                    watcher_user_id=entry.get("watcher_user_id", ""),
-                    watcher_user_name=entry.get("watcher_user_name", ""),
-                    watcher_thread_id=entry.get("watcher_thread_id", ""),
-                    watcher_message_id=entry.get("watcher_message_id", ""),
-                    watcher_interval=entry.get("watcher_interval", 0),
-                    notify_on_complete=entry.get("notify_on_complete", False),
-                    watch_patterns=entry.get("watch_patterns", []),
+                    watcher_platform="" if legacy_profile_without_home else entry.get("watcher_platform", ""),
+                    watcher_chat_id="" if legacy_profile_without_home else entry.get("watcher_chat_id", ""),
+                    watcher_user_id="" if legacy_profile_without_home else entry.get("watcher_user_id", ""),
+                    watcher_user_name="" if legacy_profile_without_home else entry.get("watcher_user_name", ""),
+                    watcher_thread_id="" if legacy_profile_without_home else entry.get("watcher_thread_id", ""),
+                    watcher_message_id="" if legacy_profile_without_home else entry.get("watcher_message_id", ""),
+                    watcher_interval=0 if legacy_profile_without_home else entry.get("watcher_interval", 0),
+                    notify_on_complete=False if legacy_profile_without_home else entry.get("notify_on_complete", False),
+                    watch_patterns=[] if legacy_profile_without_home else entry.get("watch_patterns", []),
                 )
                 with self._lock:
                     self._running[session.id] = session

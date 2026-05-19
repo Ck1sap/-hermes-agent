@@ -68,6 +68,7 @@ except Exception:
 
 AUTH_STORE_VERSION = 1
 AUTH_LOCK_TIMEOUT_SECONDS = 15.0
+STRICT_PROFILE_AUTH_ENV = "HERMES_PROFILE_STRICT_AUTH"
 
 # Nous Portal defaults
 DEFAULT_NOUS_PORTAL_URL = "https://portal.nousresearch.com"
@@ -845,6 +846,8 @@ def _global_auth_file_path() -> Optional[Path]:
 
     See issue #18594 follow-up (credential_pool shadowing).
     """
+    if profile_strict_auth_enabled():
+        return None
     try:
         from hermes_constants import get_default_hermes_root
         global_root = get_default_hermes_root()
@@ -864,6 +867,24 @@ def _global_auth_file_path() -> Optional[Path]:
     # belongs (that's what protects the real user's auth store from being
     # corrupted by a mis-configured test).
     return global_root / "auth.json"
+
+
+def profile_strict_auth_enabled() -> bool:
+    """Return True when routed-profile auth must not use global fallbacks."""
+    if is_truthy_value(os.getenv(STRICT_PROFILE_AUTH_ENV, "")):
+        return True
+    try:
+        from gateway.session_context import get_runtime_env, get_session_env
+        if is_truthy_value(get_session_env(STRICT_PROFILE_AUTH_ENV, "")):
+            return True
+        runtime_env = get_runtime_env()
+        if isinstance(runtime_env, dict) and is_truthy_value(
+            str(runtime_env.get(STRICT_PROFILE_AUTH_ENV, "") or "")
+        ):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _load_global_auth_store() -> Dict[str, Any]:
@@ -3277,6 +3298,8 @@ def _import_codex_cli_tokens() -> Optional[Dict[str, str]]:
     Returns tokens dict if valid and not expired, None otherwise.
     Does NOT write to the shared file.
     """
+    if profile_strict_auth_enabled():
+        return None
     codex_home = os.getenv("CODEX_HOME", "").strip()
     if not codex_home:
         codex_home = str(Path.home() / ".codex")
@@ -4060,6 +4083,8 @@ def _nous_shared_store_lock(timeout_seconds: float = AUTH_LOCK_TIMEOUT_SECONDS):
 
 def _merge_shared_nous_oauth_state(state: Dict[str, Any]) -> bool:
     """Copy fresher shared OAuth tokens into a profile-local Nous state."""
+    if profile_strict_auth_enabled():
+        return False
     shared = _read_shared_nous_state()
     if not shared:
         return False
@@ -4104,6 +4129,8 @@ def _write_shared_nous_state(state: Dict[str, Any]) -> None:
     (either an invoke JWT or legacy opaque session key) — only OAuth tokens
     are cross-profile useful.
     """
+    if profile_strict_auth_enabled():
+        return
     refresh_token = state.get("refresh_token")
     access_token = state.get("access_token")
     if not (isinstance(refresh_token, str) and refresh_token.strip()):
@@ -4170,6 +4197,8 @@ def _read_shared_nous_state() -> Optional[Dict[str, Any]]:
     lacks required fields. Callers should treat ``None`` as "no shared
     credentials available — fall through to device-code".
     """
+    if profile_strict_auth_enabled():
+        return None
     try:
         path = _nous_shared_store_path()
     except RuntimeError:
@@ -4195,6 +4224,8 @@ def _read_shared_nous_state() -> Optional[Dict[str, Any]]:
 
 def _clear_shared_nous_state(reason: str) -> None:
     """Remove the shared Nous OAuth store after a terminal token failure."""
+    if profile_strict_auth_enabled():
+        return
     try:
         with _nous_shared_store_lock():
             path = _nous_shared_store_path()
@@ -4340,6 +4371,8 @@ def _try_import_shared_nous_state(
     etc.) — caller should then fall through to the normal device-code
     flow.
     """
+    if profile_strict_auth_enabled():
+        return None
     try:
         with _nous_shared_store_lock(timeout_seconds=max(timeout_seconds + 5.0, AUTH_LOCK_TIMEOUT_SECONDS)):
             shared = _read_shared_nous_state()

@@ -2238,9 +2238,12 @@ def _effective_runtime_env(env: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
         profile = get_session_env("HERMES_SESSION_AGENT_PROFILE", "").strip()
         if profile_home:
             from hermes_cli.env_loader import read_hermes_dotenv_values
-            return read_hermes_dotenv_values(hermes_home=Path(profile_home))
+            runtime_env = read_hermes_dotenv_values(hermes_home=Path(profile_home))
+            runtime_env["HERMES_PROFILE_STRICT_AUTH"] = "1"
+            runtime_env["HERMES_HOME"] = profile_home
+            return runtime_env
         if profile:
-            return {}
+            return {"HERMES_PROFILE_STRICT_AUTH": "1"}
     except Exception:
         pass
     return None

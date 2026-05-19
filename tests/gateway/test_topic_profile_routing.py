@@ -5,6 +5,7 @@ import sys
 import threading
 import types
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +22,18 @@ from gateway.platforms.base import (
 )
 from gateway.session import SessionSource, SessionStore, build_session_key
 from hermes_constants import get_hermes_home, hermes_home_context
+from hermes_cli.profiles import write_profile_identity_marker
+
+
+def _mark_profile(profile_home, profile_name=None, profiles_root=None):
+    profile_home.mkdir(parents=True, exist_ok=True)
+    write_profile_identity_marker(
+        profile_name or profile_home.name,
+        profile_home,
+        profiles_root or profile_home.parent,
+        overwrite=True,
+    )
+    return profile_home
 
 
 class _CapturingAgent:
@@ -114,6 +127,7 @@ def _provider_runtime(runtime_env=None):
 
 
 def _write_profile_config(profile_home, *, prompt, model, toolsets=None, disabled=None, provider_routing=None, prefill=None):
+    _mark_profile(profile_home)
     prefill_line = f'prefill_messages_file: "{prefill}"\n' if prefill else ""
     provider_lines = ""
     if provider_routing:
@@ -165,6 +179,12 @@ def _write_bundle(home, slug, skills):
 
 
 def _source(**overrides):
+    home = overrides.get("agent_hermes_home")
+    profile = overrides.get("agent_profile")
+    if home and profile:
+        home_path = Path(str(home))
+        if home_path.is_absolute():
+            _mark_profile(home_path, str(profile))
     data = {
         "platform": Platform.TELEGRAM,
         "chat_id": "-1001",
@@ -200,7 +220,7 @@ class _KeyCapturingAdapter(BasePlatformAdapter):
 
 def test_topic_profile_resolver_matches_exact_topic_and_home(tmp_path):
     profile_home = tmp_path / "profiles" / "alpha-test"
-    profile_home.mkdir(parents=True)
+    _mark_profile(profile_home)
     route = resolve_topic_profile(
         {
             "topic_profiles_safe_root": str(tmp_path / "profiles"),
@@ -219,9 +239,11 @@ def test_topic_profile_resolver_matches_exact_topic_and_home(tmp_path):
     assert route == {"profile": "alpha-test", "profile_home": str(profile_home)}
 
 
-def test_topic_profile_resolver_handles_general_topic_and_absent_topic_falls_back():
+def test_topic_profile_resolver_handles_general_topic_and_absent_topic_falls_back(tmp_path):
+    profile_home = _mark_profile(tmp_path / "profiles" / "general-test")
     general = resolve_topic_profile(
         {
+            "topic_profiles_safe_root": str(profile_home.parent),
             "topic_profiles": [
                 {"match": {"chat_id": "-1001", "thread_id": "1"}, "profile": "general-test"},
             ]
@@ -231,6 +253,7 @@ def test_topic_profile_resolver_handles_general_topic_and_absent_topic_falls_bac
     )
     no_topic = resolve_topic_profile(
         {
+            "topic_profiles_safe_root": str(profile_home.parent),
             "topic_profiles": [
                 {"match": {"chat_id": "-1001", "thread_id": "1"}, "profile": "general-test"},
             ]
@@ -239,15 +262,17 @@ def test_topic_profile_resolver_handles_general_topic_and_absent_topic_falls_bac
         None,
     )
 
-    assert general == {"profile": "general-test"}
+    assert general == {"profile": "general-test", "profile_home": str(profile_home)}
     assert no_topic is None
 
 
-def test_topic_profile_resolver_rejects_allowed_topics_mismatch():
+def test_topic_profile_resolver_rejects_allowed_topics_mismatch(tmp_path):
+    profile_home = _mark_profile(tmp_path / "profiles" / "topic-test")
     with pytest.raises(TopicProfileConfigError, match="allowed_topics would block"):
         resolve_topic_profile(
             {
                 "allowed_topics": ["202"],
+                "topic_profiles_safe_root": str(profile_home.parent),
                 "topic_profiles": [
                     {"match": {"chat_id": "-1001", "thread_id": "101"}, "profile": "topic-test"},
                 ],
@@ -257,10 +282,13 @@ def test_topic_profile_resolver_rejects_allowed_topics_mismatch():
         )
 
 
-def test_topic_profile_resolver_rejects_default_profile():
+def test_topic_profile_resolver_rejects_default_profile(tmp_path):
+    profiles_root = tmp_path / "profiles"
+    profiles_root.mkdir()
     with pytest.raises(TopicProfileConfigError, match="Invalid .*profile"):
         resolve_topic_profile(
             {
+                "topic_profiles_safe_root": str(profiles_root),
                 "topic_profiles": [
                     {"match": {"chat_id": "-1001", "thread_id": "101"}, "profile": "default"},
                 ],
@@ -275,7 +303,7 @@ def test_topic_profiles_reject_env_allowed_topics_mismatch(monkeypatch, tmp_path
 
     hermes_home = tmp_path / ".hermes"
     profile_home = hermes_home / "profiles" / "alpha-test"
-    profile_home.mkdir(parents=True)
+    _mark_profile(profile_home)
     (hermes_home / "config.yaml").write_text(
         "telegram:\n"
         f"  topic_profiles_safe_root: {hermes_home / 'profiles'}\n"
@@ -294,10 +322,13 @@ def test_topic_profiles_reject_env_allowed_topics_mismatch(monkeypatch, tmp_path
         load_gateway_config()
 
 
-def test_topic_profile_resolver_rejects_invalid_profile_names():
+def test_topic_profile_resolver_rejects_invalid_profile_names(tmp_path):
+    profiles_root = tmp_path / "profiles"
+    profiles_root.mkdir()
     with pytest.raises(TopicProfileConfigError, match="Invalid .*profile"):
         resolve_topic_profile(
             {
+                "topic_profiles_safe_root": str(profiles_root),
                 "topic_profiles": [
                     {
                         "match": {"chat_id": "-1001", "thread_id": "101"},
@@ -310,10 +341,13 @@ def test_topic_profile_resolver_rejects_invalid_profile_names():
         )
 
 
-def test_topic_profile_resolver_rejects_missing_thread_id():
+def test_topic_profile_resolver_rejects_missing_thread_id(tmp_path):
+    profiles_root = tmp_path / "profiles"
+    profiles_root.mkdir()
     with pytest.raises(TopicProfileConfigError, match="requires match.chat_id and match.thread_id"):
         resolve_topic_profile(
             {
+                "topic_profiles_safe_root": str(profiles_root),
                 "topic_profiles": [
                     {"match": {"chat_id": "-1001"}, "profile": "no-topic-test"},
                 ]
@@ -323,10 +357,15 @@ def test_topic_profile_resolver_rejects_missing_thread_id():
         )
 
 
-def test_topic_profile_resolver_rejects_duplicate_routes():
+def test_topic_profile_resolver_rejects_duplicate_routes(tmp_path):
+    profiles_root = tmp_path / "profiles"
+    profiles_root.mkdir()
+    (profiles_root / "a").mkdir()
+    (profiles_root / "b").mkdir()
     with pytest.raises(TopicProfileConfigError, match="Duplicate"):
         resolve_topic_profile(
             {
+                "topic_profiles_safe_root": str(profiles_root),
                 "topic_profiles": [
                     {"match": {"chat_id": "-1001", "thread_id": 101}, "profile": "a"},
                     {"match": {"chat_id": "-1001", "thread_id": "101"}, "profile": "b"},
@@ -338,7 +377,7 @@ def test_topic_profile_resolver_rejects_duplicate_routes():
 
 
 def test_topic_profile_resolver_rejects_profile_home_without_safe_root(tmp_path):
-    with pytest.raises(TopicProfileConfigError, match="profile_home requires"):
+    with pytest.raises(TopicProfileConfigError, match="topic_profiles_safe_root is required"):
         resolve_topic_profile(
             {
                 "topic_profiles": [
@@ -548,8 +587,14 @@ def test_named_profile_without_explicit_home_stays_isolated_under_profiles_root(
     from gateway.run import GatewayRunner
 
     gateway_home = tmp_path / "gateway"
-    config = GatewayConfig()
-    (gateway_home / "profiles" / "alpha-test").mkdir(parents=True)
+    profile_home = _mark_profile(gateway_home / "profiles" / "alpha-test")
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={"topic_profiles_safe_root": str(profile_home.parent)}
+            )
+        }
+    )
 
     with hermes_home_context(gateway_home):
         runner = object.__new__(GatewayRunner)
@@ -666,7 +711,7 @@ def test_relative_explicit_profile_home_is_resolved_inside_safe_root(tmp_path):
     gateway_home = tmp_path / "gateway"
     profiles_root = tmp_path / "profiles"
     profile_home = profiles_root / "relative-home"
-    profile_home.mkdir(parents=True)
+    _mark_profile(profile_home, "alpha-test")
     config = GatewayConfig(
         platforms={
             Platform.TELEGRAM: PlatformConfig(
@@ -690,7 +735,13 @@ def test_missing_named_profile_fails_closed(tmp_path):
     from gateway.run import GatewayRunner, TopicProfileRoutingError
 
     gateway_home = tmp_path / "gateway"
-    config = GatewayConfig()
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={"topic_profiles_safe_root": str(gateway_home / "profiles")}
+            )
+        }
+    )
 
     with hermes_home_context(gateway_home):
         runner = object.__new__(GatewayRunner)
@@ -708,9 +759,15 @@ def test_routed_profile_runtime_env_is_loaded_without_mutating_process_env(monke
 
     gateway_home = tmp_path / "gateway"
     profile_home = gateway_home / "profiles" / "alpha-test"
-    profile_home.mkdir(parents=True)
+    _mark_profile(profile_home)
     (profile_home / ".env").write_text("OPENROUTER_API_KEY=profile-key\n", encoding="utf-8")
-    config = GatewayConfig()
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={"topic_profiles_safe_root": str(profile_home.parent)}
+            )
+        }
+    )
     captured = {}
 
     def _capture_runtime(runtime_env=None):
@@ -740,7 +797,9 @@ def test_routed_profile_runtime_env_is_loaded_without_mutating_process_env(monke
 
     assert model == "test-model"
     assert runtime["api_key"] == "profile-key"
-    assert captured["runtime_env"] == {"OPENROUTER_API_KEY": "profile-key"}
+    assert captured["runtime_env"]["OPENROUTER_API_KEY"] == "profile-key"
+    assert captured["runtime_env"]["HERMES_PROFILE_STRICT_AUTH"] == "1"
+    assert captured["runtime_env"]["HERMES_HOME"] == str(profile_home)
     assert os.environ["OPENROUTER_API_KEY"] == "main-key"
 
 
@@ -765,12 +824,14 @@ async def test_hermes_home_context_is_task_local(tmp_path):
 def test_config_yaml_bridges_telegram_topic_profiles(monkeypatch, tmp_path):
     from gateway.config import load_gateway_config
 
+    profile_home = _mark_profile(tmp_path / "profiles" / "alpha-test")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text(
-        """
+        f"""
 telegram:
   enabled: true
   token: test-token
+  topic_profiles_safe_root: {profile_home.parent}
   topic_profiles:
     - match:
         chat_id: "-1001"
@@ -783,6 +844,40 @@ telegram:
     config = load_gateway_config()
 
     assert config.platforms[Platform.TELEGRAM].extra["topic_profiles"][0]["profile"] == "alpha-test"
+
+
+def test_config_yaml_relative_safe_root_survives_runtime_cwd_change(monkeypatch, tmp_path):
+    from gateway.config import load_gateway_config
+
+    profile_home = _mark_profile(tmp_path / "profiles" / "alpha-test")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        """
+telegram:
+  enabled: true
+  token: test-token
+  topic_profiles_safe_root: profiles
+  topic_profiles:
+    - match:
+        chat_id: "-1001"
+        thread_id: 101
+      profile: alpha-test
+""",
+        encoding="utf-8",
+    )
+
+    config = load_gateway_config()
+    other_cwd = tmp_path / "service-cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    route = resolve_topic_profile(
+        config.platforms[Platform.TELEGRAM].extra,
+        "-1001",
+        "101",
+    )
+
+    assert route == {"profile": "alpha-test", "profile_home": str(profile_home)}
 
 
 def test_config_yaml_warns_for_ui_platforms_topic_profiles(monkeypatch, tmp_path, caplog):
@@ -883,7 +978,7 @@ async def test_runner_fallback_hydrates_topic_profile_before_quick_key(monkeypat
 
     profiles_root = tmp_path / "profiles"
     profile_home = profiles_root / "atlas"
-    profile_home.mkdir(parents=True)
+    _mark_profile(profile_home)
     config = GatewayConfig(
         platforms={
             Platform.TELEGRAM: PlatformConfig(
@@ -928,10 +1023,14 @@ async def test_runner_fallback_hydrates_topic_profile_before_quick_key(monkeypat
 async def test_runner_fallback_no_topic_profile_match_stays_main(monkeypatch, tmp_path):
     from gateway.run import GatewayRunner
 
+    gateway_home = tmp_path / "gateway"
+    profiles_root = gateway_home / "profiles"
+    _mark_profile(profiles_root / "atlas")
     config = GatewayConfig(
         platforms={
             Platform.TELEGRAM: PlatformConfig(
                 extra={
+                    "topic_profiles_safe_root": str(profiles_root),
                     "topic_profiles": [
                         {"match": {"chat_id": "-1001", "thread_id": "10"}, "profile": "atlas"}
                     ],
@@ -946,7 +1045,7 @@ async def test_runner_fallback_no_topic_profile_match_stays_main(monkeypatch, tm
         captured["source"] = source
         return "ok"
 
-    with hermes_home_context(tmp_path / "gateway"):
+    with hermes_home_context(gateway_home):
         runner = _make_runner(config)
         runner._is_user_authorized = lambda _source: True
         monkeypatch.setattr(runner, "_handle_message_with_agent", fake_inner)
@@ -997,9 +1096,9 @@ def test_runner_fallback_normalizes_forum_general_topic_from_raw_message(tmp_pat
 
     runner._hydrate_topic_profile_for_event(event)
 
-    assert event.source.thread_id == "1"
-    assert event.source.agent_profile == "atlas"
-    assert event.source.agent_hermes_home == str(profile_home)
+    assert event.source.thread_id is None
+    assert event.source.agent_profile is None
+    assert event.source.agent_hermes_home is None
 
 
 def test_try_resolve_fallback_provider_uses_scoped_key_env(monkeypatch, tmp_path):
@@ -1937,7 +2036,9 @@ async def test_auto_compression_hygiene_uses_profile_runtime_home_and_session_db
     hygiene_init = _HygieneAgent.inits[0]
     assert hygiene_init["hermes_home_at_init"] == str(profile_home)
     assert _HygieneAgent.home_at_compress == str(profile_home)
-    assert hygiene_init["runtime_env"] == {"OPENROUTER_API_KEY": "sk-test-profile-key"}
+    assert hygiene_init["runtime_env"]["OPENROUTER_API_KEY"] == "sk-test-profile-key"
+    assert hygiene_init["runtime_env"]["HERMES_PROFILE_STRICT_AUTH"] == "1"
+    assert hygiene_init["runtime_env"]["HERMES_HOME"] == str(profile_home)
     assert hygiene_init["session_db"] is profile_store._db
     assert hygiene_init["api_key"] == "sk-test-profile-key"
 
@@ -3047,8 +3148,13 @@ async def test_compress_command_uses_profile_runtime_home_and_session_db(monkeyp
     captured_runtime = {}
 
     def _capturing_provider_runtime(runtime_env=None):
+        from hermes_cli.auth import profile_strict_auth_enabled
+        from gateway.session_context import get_session_env
+
         captured_runtime["resolver_home"] = str(get_hermes_home())
         captured_runtime["runtime_env"] = runtime_env
+        captured_runtime["strict_auth"] = profile_strict_auth_enabled()
+        captured_runtime["session_home"] = get_session_env("HERMES_SESSION_AGENT_HERMES_HOME", "")
         return _provider_runtime(runtime_env=runtime_env)
 
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", _capturing_provider_runtime)
@@ -3077,11 +3183,47 @@ async def test_compress_command_uses_profile_runtime_home_and_session_db(monkeyp
     init = _ManualCompressAgent.last_init
     assert init["hermes_home_at_init"] == str(profile_home)
     assert _ManualCompressAgent.home_at_compress == str(profile_home)
-    assert init["runtime_env"] == {"OPENROUTER_API_KEY": "sk-test-profile-key"}
+    assert init["runtime_env"]["OPENROUTER_API_KEY"] == "sk-test-profile-key"
+    assert init["runtime_env"]["HERMES_PROFILE_STRICT_AUTH"] == "1"
+    assert init["runtime_env"]["HERMES_HOME"] == str(profile_home)
     assert init["session_db"] is profile_store._db
     assert init["api_key"] == "sk-test-profile-key"
     assert captured_runtime["resolver_home"] == str(profile_home)
-    assert captured_runtime["runtime_env"] == {"OPENROUTER_API_KEY": "sk-test-profile-key"}
+    assert captured_runtime["runtime_env"]["OPENROUTER_API_KEY"] == "sk-test-profile-key"
+    assert captured_runtime["runtime_env"]["HERMES_PROFILE_STRICT_AUTH"] == "1"
+    assert captured_runtime["runtime_env"]["HERMES_HOME"] == str(profile_home)
+    assert captured_runtime["strict_auth"] is True
+    assert captured_runtime["session_home"] == str(profile_home)
+
+
+def test_gateway_config_file_loader_validates_topic_profile_identity(tmp_path):
+    from gateway.run import _load_gateway_config_from_file
+
+    gateway_home = tmp_path / "gateway"
+    profiles_root = gateway_home / "profiles"
+    profile_home = profiles_root / "alpha-test"
+    profile_home.mkdir(parents=True)
+    config_path = tmp_path / "gateway-config.yaml"
+    config_path.write_text(
+        "platforms:\n"
+        "  telegram:\n"
+        "    enabled: true\n"
+        "    token: test-token\n"
+        "    extra:\n"
+        f"      topic_profiles_safe_root: {profiles_root}\n"
+        "      topic_profiles:\n"
+        "        - match:\n"
+        "            chat_id: '-1001'\n"
+        "            thread_id: '101'\n"
+        "          profile: alpha-test\n",
+        encoding="utf-8",
+    )
+
+    with hermes_home_context(gateway_home), pytest.raises(
+        TopicProfileConfigError,
+        match="Missing .hermes_profile.json",
+    ):
+        _load_gateway_config_from_file(config_path)
 
 
 @pytest.mark.asyncio
@@ -3273,8 +3415,8 @@ async def test_agents_command_filters_agents_and_processes_to_profile_scope(monk
     profiles_root = gateway_home / "profiles"
     alpha_home = profiles_root / "alpha-test"
     beta_home = profiles_root / "beta-test"
-    alpha_home.mkdir(parents=True)
-    beta_home.mkdir(parents=True)
+    _mark_profile(alpha_home)
+    _mark_profile(beta_home)
     config = GatewayConfig(
         platforms={
             Platform.TELEGRAM: PlatformConfig(

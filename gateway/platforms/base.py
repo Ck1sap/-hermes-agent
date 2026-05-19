@@ -48,6 +48,27 @@ def _is_path_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
+def _has_symlink_ancestor(path: Path, stop_at: Path | None = None) -> bool:
+    current = path
+    stop = stop_at.resolve(strict=False) if stop_at is not None else None
+    while True:
+        try:
+            if current.exists() and current.is_symlink():
+                return True
+        except OSError:
+            return True
+        if stop is not None:
+            try:
+                if current.resolve(strict=False) == stop:
+                    return False
+            except OSError:
+                return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
 def _platform_name(platform) -> str:
     """Normalize a Platform enum / raw string into a lowercase name."""
     value = getattr(platform, "value", platform)
@@ -1284,12 +1305,12 @@ def normalize_topic_profile_routes(
     config_extra: dict,
     *,
     hermes_home: str | Path | None = None,
+    require_identity: bool = False,
 ) -> list[dict]:
     """Validate and normalize Telegram topic-to-profile routing rules.
 
     The public routing surface is deliberately small: exact chat/topic matches
-    map to existing Hermes profile names.  Explicit homes are allowed only for
-    sandbox-style setups that declare a safe root.
+    map to existing Hermes profile names under a declared safe root.
     """
     routes = config_extra.get("topic_profiles") or []
     if not routes:
@@ -1299,21 +1320,29 @@ def normalize_topic_profile_routes(
 
     safe_root_raw = config_extra.get("topic_profiles_safe_root")
     safe_root: Path | None = None
-    if safe_root_raw:
-        safe_root_candidate = Path(str(safe_root_raw)).expanduser()
-        if not safe_root_candidate.is_absolute():
-            base_home = Path(hermes_home).expanduser() if hermes_home else Path.cwd()
-            safe_root_candidate = base_home / safe_root_candidate
-        if safe_root_candidate.is_symlink():
-            raise TopicProfileConfigError(
-                "telegram.topic_profiles_safe_root must not be a symlink"
-            )
-        safe_root = safe_root_candidate.resolve(strict=False)
-        default_home = (Path.home() / ".hermes").resolve(strict=False)
-        if safe_root == default_home:
-            raise TopicProfileConfigError(
-                "telegram.topic_profiles_safe_root must not be ~/.hermes"
-            )
+    if not safe_root_raw:
+        raise TopicProfileConfigError(
+            "telegram.topic_profiles_safe_root is required when telegram.topic_profiles is set"
+        )
+    safe_root_candidate = Path(str(safe_root_raw)).expanduser()
+    if not safe_root_candidate.is_absolute():
+        base_home = Path(hermes_home).expanduser() if hermes_home else Path.cwd()
+        safe_root_candidate = base_home / safe_root_candidate
+    if safe_root_candidate.is_symlink() or _has_symlink_ancestor(safe_root_candidate):
+        raise TopicProfileConfigError(
+            "telegram.topic_profiles_safe_root must not be or contain a symlink"
+        )
+    safe_root = safe_root_candidate.resolve(strict=False)
+    default_home = (Path.home() / ".hermes").resolve(strict=False)
+    if safe_root == default_home:
+        raise TopicProfileConfigError(
+            "telegram.topic_profiles_safe_root must not be ~/.hermes"
+        )
+    if not safe_root.is_dir():
+        raise TopicProfileConfigError(
+            "telegram.topic_profiles_safe_root must exist and be a directory"
+        )
+    config_extra["topic_profiles_safe_root"] = str(safe_root)
 
     normalized: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -1364,29 +1393,39 @@ def normalize_topic_profile_routes(
 
         home_raw = route.get("profile_home") or route.get("home") or route.get("hermes_home")
         if home_raw:
-            if safe_root is None:
-                raise TopicProfileConfigError(
-                    "telegram.topic_profiles profile_home requires "
-                    "telegram.topic_profiles_safe_root"
-                )
             home_path = Path(str(home_raw)).expanduser()
             if not home_path.is_absolute():
                 home_path = safe_root / home_path
-            if home_path.is_symlink():
+        else:
+            home_path = safe_root / profile
+
+        if home_path.is_symlink() or _has_symlink_ancestor(home_path, safe_root.parent):
+            raise TopicProfileConfigError(
+                f"telegram.topic_profiles[{idx}].profile_home must not be or contain a symlink"
+            )
+        resolved_home = home_path.resolve(strict=False)
+        if not _is_path_relative_to(resolved_home, safe_root):
+            raise TopicProfileConfigError(
+                f"telegram.topic_profiles[{idx}].profile_home must be inside "
+                "telegram.topic_profiles_safe_root"
+            )
+        if resolved_home == (Path.home() / ".hermes").resolve(strict=False):
+            raise TopicProfileConfigError(
+                f"telegram.topic_profiles[{idx}].profile_home must not be ~/.hermes"
+            )
+        if not resolved_home.is_dir():
+            raise TopicProfileConfigError(
+                f"telegram.topic_profiles[{idx}].profile_home must exist"
+            )
+        if require_identity:
+            try:
+                from hermes_cli.profiles import validate_profile_identity
+                validate_profile_identity(profile, resolved_home, safe_root)
+            except Exception as exc:
                 raise TopicProfileConfigError(
-                    f"telegram.topic_profiles[{idx}].profile_home must not be a symlink"
-                )
-            resolved_home = home_path.resolve(strict=False)
-            if not _is_path_relative_to(resolved_home, safe_root):
-                raise TopicProfileConfigError(
-                    f"telegram.topic_profiles[{idx}].profile_home must be inside "
-                    "telegram.topic_profiles_safe_root"
-                )
-            if resolved_home == (Path.home() / ".hermes").resolve(strict=False):
-                raise TopicProfileConfigError(
-                    f"telegram.topic_profiles[{idx}].profile_home must not be ~/.hermes"
-                )
-            item["profile_home"] = str(resolved_home)
+                    f"telegram.topic_profiles[{idx}] profile identity is invalid: {exc}"
+                ) from exc
+        item["profile_home"] = str(resolved_home)
 
         normalized.append(item)
 
