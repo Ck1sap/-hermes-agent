@@ -294,6 +294,18 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                                "two retries. Omit to use the dispatcher's "
                                "kanban.failure_limit config "
                                f"(default {kb.DEFAULT_FAILURE_LIMIT}).")
+    p_create.add_argument("--subscribe-platform", default=None,
+                          help="Auto-subscribe to notifications from this platform "
+                               "(e.g. feishu, telegram, discord)")
+    p_create.add_argument("--subscribe-chat-id", default=None,
+                          help="Chat ID for notification subscription "
+                               "(required with --subscribe-platform)")
+    p_create.add_argument("--subscribe-thread-id", default=None,
+                          help="Thread/Topic ID for notification subscription "
+                               "(optional)")
+    p_create.add_argument("--subscribe-user-id", default=None,
+                          help="User ID for notification subscription "
+                               "(optional)")
     p_create.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # --- list ---
@@ -433,6 +445,16 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
 
     p_unblock = sub.add_parser("unblock", help="Return one or more blocked tasks to ready")
     p_unblock.add_argument("task_ids", nargs="+")
+
+    p_rerun = sub.add_parser("rerun",
+                             help="Reset a completed/blocked task to ready for another attempt")
+    p_rerun.add_argument("task_id")
+    p_rerun.add_argument("--reason", default=None,
+                         help="Why the task is being rerun (recorded in event + comment)")
+    p_rerun.add_argument("--reassign", dest="new_assignee", default=None,
+                         help="Assign the task to a new profile on rerun")
+    p_rerun.add_argument("--append", dest="append_body", default=None,
+                         help="Append a note/body to the task")
 
     p_archive = sub.add_parser("archive", help="Archive one or more tasks")
     p_archive.add_argument("task_ids", nargs="+")
@@ -762,6 +784,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "edit":     _cmd_edit,
         "block":    _cmd_block,
         "unblock":  _cmd_unblock,
+        "rerun":    _cmd_rerun,
         "archive":  _cmd_archive,
         "tail":     _cmd_tail,
         "dispatch": _cmd_dispatch,
@@ -1098,6 +1121,17 @@ def _cmd_create(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    subscribe = None
+    sub_platform = getattr(args, "subscribe_platform", None)
+    sub_chat_id = getattr(args, "subscribe_chat_id", None)
+    if sub_platform and sub_chat_id:
+        subscribe = {"platform": sub_platform, "chat_id": sub_chat_id}
+        sub_thread = getattr(args, "subscribe_thread_id", None)
+        if sub_thread:
+            subscribe["thread_id"] = sub_thread
+        sub_user = getattr(args, "subscribe_user_id", None)
+        if sub_user:
+            subscribe["user_id"] = sub_user
     with kb.connect() as conn:
         task_id = kb.create_task(
             conn,
@@ -1115,6 +1149,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             max_runtime_seconds=max_runtime,
             skills=getattr(args, "skills", None) or None,
             max_retries=max_retries,
+            subscribe=subscribe,
         )
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
@@ -1688,6 +1723,28 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
             else:
                 print(f"Unblocked {tid}")
     return 0 if not failed else 1
+
+
+def _cmd_rerun(args: argparse.Namespace) -> int:
+    """``hermes kanban rerun <task_id> [--reason ...] [--reassign ...] [--append ...]``"""
+    with kb.connect() as conn:
+        ok = kb.rerun_task(
+            conn,
+            args.task_id,
+            reason=args.reason,
+            new_assignee=args.new_assignee,
+            append_body=args.append_body,
+        )
+        if ok:
+            tid = args.task_id
+            t = kb.get_task(conn, tid)
+            status = t.status if t else "?"
+            print(f"Rerun {tid} → {status}")
+            return 0
+        else:
+            print(f"cannot rerun {args.task_id} (not in a rerunnable state)",
+                  file=sys.stderr)
+            return 1
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
