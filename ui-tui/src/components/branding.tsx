@@ -4,6 +4,7 @@ import unicodeSpinners from 'unicode-animations'
 
 import { artWidth, caduceus, CADUCEUS_WIDTH, logo, LOGO_WIDTH } from '../banner.js'
 import { flat } from '../lib/text.js'
+import { useI18n } from '../i18n/index.js'
 import type { Theme } from '../theme.js'
 import type { PanelSection, SessionInfo } from '../types.js'
 
@@ -98,6 +99,7 @@ const TOOLSETS_MAX = 8
 
 export function SessionPanel({ info, sid, t }: SessionPanelProps) {
   const cols = useStdout().stdout?.columns ?? 100
+  const { t: _t } = useI18n()
   const heroLines = caduceus(t.color, t.bannerHero || undefined)
   const leftW = Math.min((artWidth(heroLines) || CADUCEUS_WIDTH) + 4, Math.floor(cols * 0.4))
   const wide = cols >= 90 && leftW + 40 < cols
@@ -136,7 +138,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
 
   const skillsBody = () => {
     if (info.lazy && skillEntries.length === 0) {
-      return <InlineLoader label="scanning skills" t={t} />
+      return <InlineLoader label={_t('session.scanning_skills')} t={t} />
     }
 
     const shown = skillEntries.slice(0, SKILLS_MAX)
@@ -151,7 +153,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
           </Text>
         ))}
         {overflow > 0 && (
-          <Text color={t.color.muted}>(and {overflow} more categories…)</Text>
+          <Text color={t.color.muted}>{_t('session.more_categories', { count: String(overflow) })}</Text>
         )}
       </>
     )
@@ -174,7 +176,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
           </Text>
         ))}
         {overflow > 0 && (
-          <Text color={t.color.muted}>(and {overflow} more toolsets…)</Text>
+          <Text color={t.color.muted}>{_t('session.more_toolsets', { count: String(overflow) })}</Text>
         )}
       </>
     )
@@ -205,7 +207,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
 
   const systemBody = () => {
     if (sysPromptLen === 0) {
-      return <Text color={t.color.muted}>No system prompt loaded.</Text>
+      return <Text color={t.color.muted}>{_t('session.no_system_prompt')}</Text>
     }
 
     return (
@@ -255,7 +257,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
             onToggle={() => setToolsOpen(v => !v)}
             open={toolsOpen}
             t={t}
-            title="Available Tools"
+            title={_t('session.available_tools')}
           />
           {toolsOpen && toolsBody()}
         </Box>
@@ -268,7 +270,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
             open={skillsOpen}
             suffix={skillsCatCount > 0 ? `in ${skillsCatCount} categor${skillsCatCount === 1 ? 'y' : 'ies'}` : undefined}
             t={t}
-            title="Available Skills"
+            title={_t('session.available_skills')}
           />
           {skillsOpen && skillsBody()}
         </Box>
@@ -281,7 +283,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
               open={systemOpen}
               suffix={`— ${sysPromptLen.toLocaleString()} chars`}
               t={t}
-              title="System Prompt"
+              title={_t('session.system_prompt')}
             />
             {systemOpen && systemBody()}
           </Box>
@@ -296,7 +298,7 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
               open={mcpOpen}
               suffix="connected"
               t={t}
-              title="MCP Servers"
+              title={_t('session.mcp_servers')}
             />
             {mcpOpen && mcpBody()}
           </Box>
@@ -305,11 +307,11 @@ export function SessionPanel({ info, sid, t }: SessionPanelProps) {
         <Text />
 
         <Text color={t.color.text}>
-          {toolsTotal} tools{' · '}
-          {skillsTotal} skills
+          {_t('session.tools_count', { count: String(toolsTotal) })}{' · '}
+          {_t('session.skills_count', { count: String(skillsTotal) })}
           {info.mcp_servers?.length ? ` · ${info.mcp_servers.length} MCP` : ''}
           {' · '}
-          <Text color={t.color.muted}>/help for commands</Text>
+          <Text color={t.color.muted}>{_t('session.help_commands')}</Text>
         </Text>
 
         {typeof info.update_behind === 'number' && info.update_behind > 0 && (
