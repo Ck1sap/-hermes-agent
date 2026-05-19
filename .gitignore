@@ -60,6 +60,11 @@ hermes_cli/web_dist/
 web/public/fonts/
 web/public/ds-assets/
 
+# Web UI test artifacts
+web/artifacts/
+web/test-results/
+web/playwright-report/
+
 # Release script temp files
 .release_notes.md
 mini-swe-agent/
@@ -69,6 +74,8 @@ mini-swe-agent/
 .nix-stamps/
 result
 website/static/api/skills-index.json
+# Claude Code project files
+.claude/
 models-dev-upstream/
 hermes_cli/tui_dist/*
 hermes_cli/scripts/
