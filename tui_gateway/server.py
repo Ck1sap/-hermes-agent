@@ -759,6 +759,9 @@ def resolve_skin() -> dict:
 
         init_skin_from_config(_load_cfg())
         skin = get_active_skin()
+        cfg = _load_cfg()
+        display = cfg.get("display") or {}
+        language = str(display.get("language", "en")).strip() or "en"
         return {
             "name": skin.name,
             "colors": skin.colors,
@@ -767,9 +770,10 @@ def resolve_skin() -> dict:
             "banner_hero": skin.banner_hero,
             "tool_prefix": skin.tool_prefix,
             "help_header": (skin.branding or {}).get("help_header", ""),
+            "language": language,
         }
     except Exception:
-        return {}
+        return {"language": "en"}
 
 
 def _resolve_model() -> str:

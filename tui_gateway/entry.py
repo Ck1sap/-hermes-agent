@@ -9,7 +9,7 @@ if _src_root and _src_root not in sys.path:
     sys.path.insert(0, _src_root)
 # Strip '' and '.' — both resolve to CWD at import time and can let a local
 # directory shadow installed packages.
-sys.path = [p for p in sys.path if p not in {"", "."}]
+sys.path = [p for p in sys.path if p not in ("", ".")]
 
 import json
 import signal
@@ -216,10 +216,19 @@ def main():
         except Exception:
             pass
 
+    skin_data = resolve_skin()
+    language = skin_data.pop("language", "en")  # Extract language from skin data
+    
     if not write_json({
         "jsonrpc": "2.0",
         "method": "event",
-        "params": {"type": "gateway.ready", "payload": {"skin": resolve_skin()}},
+        "params": {
+            "type": "gateway.ready",
+            "payload": {
+                "skin": skin_data,
+                "language": language
+            }
+        },
     }):
         _log_exit("startup write failed (broken stdout pipe before first event)")
         sys.exit(0)

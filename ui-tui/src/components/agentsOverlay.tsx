@@ -13,6 +13,7 @@ import { $spawnDiff, $spawnHistory, clearDiffPair, type SpawnSnapshot } from '..
 import { useTurnSelector } from '../app/turnStore.js'
 import type { GatewayClient } from '../gatewayClient.js'
 import type { DelegationPauseResponse, DelegationStatusResponse, SubagentInterruptResponse } from '../gatewayTypes.js'
+import { useI18n } from '../i18n/index.js'
 import { asRpcResult } from '../lib/rpc.js'
 import {
   buildSubagentTree,
@@ -57,33 +58,25 @@ const FILTER_LABEL: Record<FilterMode, string> = {
 }
 
 const STATUS_RANK: Record<Status, number> = {
-  error: 0,
   failed: 0,
   interrupted: 1,
-  timeout: 1,
   running: 2,
   queued: 3,
   completed: 4
 }
 
-const statusRank = (status: string): number => STATUS_RANK[status as Status] ?? STATUS_RANK.error
-
 const SORT_COMPARATORS: Record<SortMode, (a: SubagentNode, b: SubagentNode) => number> = {
   'depth-first': (a, b) => a.item.depth - b.item.depth || a.item.index - b.item.index,
   'tools-desc': (a, b) => b.aggregate.totalTools - a.aggregate.totalTools,
   'duration-desc': (a, b) => b.aggregate.totalDuration - a.aggregate.totalDuration,
-  status: (a, b) => statusRank(a.item.status) - statusRank(b.item.status)
+  status: (a, b) => STATUS_RANK[a.item.status] - STATUS_RANK[b.item.status]
 }
 
 const FILTER_PREDICATES: Record<FilterMode, (n: SubagentNode) => boolean> = {
   all: () => true,
   leaf: n => n.children.length === 0,
   running: n => n.item.status === 'running' || n.item.status === 'queued',
-  failed: n =>
-    n.item.status === 'error' ||
-    n.item.status === 'failed' ||
-    n.item.status === 'interrupted' ||
-    n.item.status === 'timeout'
+  failed: n => n.item.status === 'failed' || n.item.status === 'interrupted'
 }
 
 const STATUS_GLYPH: Record<Status, { color: (t: Theme) => string; glyph: string }> = {
@@ -91,9 +84,7 @@ const STATUS_GLYPH: Record<Status, { color: (t: Theme) => string; glyph: string 
   queued: { color: t => t.color.muted, glyph: '○' },
   completed: { color: t => t.color.statusGood, glyph: '✓' },
   interrupted: { color: t => t.color.warn, glyph: '■' },
-  failed: { color: t => t.color.error, glyph: '✗' },
-  timeout: { color: t => t.color.warn, glyph: '⌛' },
-  error: { color: t => t.color.error, glyph: '⚠' }
+  failed: { color: t => t.color.error, glyph: '✗' }
 }
 
 // Heatmap palette — cold → hot, resolved against the active theme.
@@ -121,8 +112,7 @@ const formatRowId = (n: number): string => String(n + 1).padStart(2, ' ')
 const cycle = <T,>(order: readonly T[], current: T): T => order[(order.indexOf(current) + 1) % order.length]!
 
 const statusGlyph = (item: SubagentProgress, t: Theme) => {
-  // Defensive fallback for cross-version snapshots with unknown statuses.
-  const g = STATUS_GLYPH[item.status] ?? STATUS_GLYPH.error
+  const g = STATUS_GLYPH[item.status]
 
   return { color: g.color(t), glyph: g.glyph }
 }
@@ -400,6 +390,7 @@ function Field({ name, t, value }: { name: string; t: Theme; value: ReactNode })
 }
 
 function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) {
+  const { t: _t } = useI18n()
   const { aggregate: agg, item } = node
   const { color, glyph } = statusGlyph(item, t)
 
@@ -443,7 +434,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
       </Box>
 
       {localTokens > 0 || localCost > 0 ? (
-        <OverlaySection defaultOpen t={t} title="Budget">
+        <OverlaySection defaultOpen t={t} title={_t('agents.budget')}>
           {localTokens > 0 ? (
             <Field
               name="tokens"
@@ -475,7 +466,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
       ) : null}
 
       {filesRead.length > 0 || filesWritten.length > 0 ? (
-        <OverlaySection count={filesRead.length + filesWritten.length} t={t} title="Files">
+        <OverlaySection count={filesRead.length + filesWritten.length} t={t} title={_t('agents.files')}>
           {filesWritten.slice(0, 8).map((p, i) => (
             <Text color={t.color.statusGood} key={`w-${i}`} wrap="truncate-end">
               +{p}
@@ -493,7 +484,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
       ) : null}
 
       {toolLines.length > 0 ? (
-        <OverlaySection count={toolLines.length} defaultOpen t={t} title="Tool calls">
+        <OverlaySection count={toolLines.length} defaultOpen t={t} title={_t('agents.tool_calls')}>
           {toolLines.map((line, i) => (
             <Text color={t.color.text} key={i} wrap="wrap">
               <Text color={t.color.muted}>·</Text> {line}
@@ -503,7 +494,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
       ) : null}
 
       {outputTail.length > 0 ? (
-        <OverlaySection count={outputTail.length} defaultOpen t={t} title="Output">
+        <OverlaySection count={outputTail.length} defaultOpen t={t} title={_t('agents.output')}>
           {outputTail.map((entry, i) => (
             <Text color={entry.isError ? t.color.error : t.color.text} key={i} wrap="wrap">
               <Text bold color={entry.isError ? t.color.error : t.color.accent}>
@@ -516,7 +507,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
       ) : null}
 
       {item.notes.length ? (
-        <OverlaySection count={item.notes.length} t={t} title="Progress">
+        <OverlaySection count={item.notes.length} t={t} title={_t('agents.progress')}>
           {item.notes.slice(-6).map((line, i) => (
             <Text color={t.color.text} key={i} wrap="wrap">
               <Text color={t.color.label}>·</Text> {line}
@@ -526,7 +517,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
       ) : null}
 
       {item.summary ? (
-        <OverlaySection defaultOpen t={t} title="Summary">
+        <OverlaySection defaultOpen t={t} title={_t('agents.summary')}>
           <Text color={t.color.text} wrap="wrap">
             {item.summary}
           </Text>
@@ -697,6 +688,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   const history = useStore($spawnHistory)
   const diffPair = useStore($spawnDiff)
   const { stdout } = useStdout()
+  const { t: _t } = useI18n()
 
   // historyIndex === 0: live turn.  1..N pulls the Nth-most-recent archived
   // snapshot.  /replay passes N on open.
@@ -973,7 +965,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
 
   const title =
     replayMode && effectiveSnapshot
-      ? `${historyIndex > 0 ? `Replay ${historyIndex}/${history.length}` : 'Last turn'} · finished ${new Date(
+      ? `${historyIndex > 0 ? `Replay ${historyIndex}/${history.length}` : _t('agents.last_turn')} · finished ${new Date(
           effectiveSnapshot.finishedAt
         ).toLocaleTimeString()}`
       : `Spawn tree${delegation.paused ? ' · ⏸ paused' : ''}`
