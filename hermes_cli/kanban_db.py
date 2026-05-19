@@ -607,6 +607,7 @@ class Task:
     # ``kanban.failure_limit`` config, and then to ``DEFAULT_FAILURE_LIMIT``.
     # Name matches the ``--max-retries`` CLI flag on ``kanban create``.
     max_retries: Optional[int] = None
+    block_reason: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -670,6 +671,9 @@ class Task:
             skills=skills_value,
             max_retries=(
                 row["max_retries"] if "max_retries" in keys else None
+            ),
+            block_reason=(
+                row["block_reason"] if "block_reason" in keys else None
             ),
         )
 
@@ -797,7 +801,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``max_retries=1`` blocks on the first failure. NULL (the common
     -- case) falls through to the dispatcher-level ``kanban.failure_limit``
     -- config and then ``DEFAULT_FAILURE_LIMIT``.
-    max_retries          INTEGER
+    max_retries          INTEGER,
+    -- Reason the task was blocked, if status='blocked'.  Stored
+    -- denormalised so promotion checks can read it without a join.
+    block_reason         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1076,6 +1083,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         # which is the correct default (they keep the global behaviour
         # they were getting before the column existed).
         _add_column_if_missing(conn, "tasks", "max_retries", "max_retries INTEGER")
+    if "block_reason" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "block_reason", "block_reason TEXT"
+        )
 
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
@@ -1868,12 +1879,19 @@ def recompute_ready(conn: sqlite3.Connection) -> int:
         for row in todo_rows:
             task_id = row["id"]
             parents = conn.execute(
-                "SELECT t.status FROM tasks t "
+                "SELECT t.status, t.block_reason FROM tasks t "
                 "JOIN task_links l ON l.parent_id = t.id "
                 "WHERE l.child_id = ?",
                 (task_id,),
             ).fetchall()
-            if all(p["status"] in {"done", "archived"} for p in parents):
+            if all(
+                p["status"] in {"done", "archived"}
+                or (
+                    p["status"] == "blocked"
+                    and (p["block_reason"] or "").startswith("review-required")
+                )
+                for p in parents
+            ):
                 conn.execute(
                     "UPDATE tasks SET status = 'ready' WHERE id = ? AND status = 'todo'",
                     (task_id,),
@@ -1914,7 +1932,11 @@ def claim_task(
         undone = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            "WHERE l.child_id = ? AND ("
+            "  p.status NOT IN ('done', 'archived')"
+            "  AND NOT (p.status = 'blocked'"
+            "           AND p.block_reason LIKE 'review-required%')"
+            ") LIMIT 1",
             (task_id,),
         ).fetchone()
         if undone:
@@ -2640,25 +2662,27 @@ def block_task(
                    SET status       = 'blocked',
                        claim_lock   = NULL,
                        claim_expires= NULL,
-                       worker_pid   = NULL
+                       worker_pid   = NULL,
+                       block_reason = ?
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """,
-                (task_id,),
+                (reason, task_id),
             )
         else:
             cur = conn.execute(
                 """
                 UPDATE tasks
                    SET status       = 'blocked',
-                       claim_lock   = NULL,
-                       claim_expires= NULL,
-                       worker_pid   = NULL
+                        claim_lock   = NULL,
+                        claim_expires= NULL,
+                        worker_pid   = NULL,
+                        block_reason = ?
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                    AND current_run_id = ?
                 """,
-                (task_id, int(expected_run_id)),
+                (reason, task_id, int(expected_run_id)),
             )
         if cur.rowcount != 1:
             return False
@@ -2716,21 +2740,39 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         undone_parents = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks p ON p.id = l.parent_id "
-            "WHERE l.child_id = ? AND p.status != 'done' LIMIT 1",
+            "WHERE l.child_id = ? AND ("
+            "  p.status != 'done'"
+            "  AND NOT (p.status = 'blocked'"
+            "           AND p.block_reason LIKE 'review-required%')"
+            ") LIMIT 1",
             (task_id,),
         ).fetchone()
         new_status = "todo" if undone_parents else "ready"
         cur = conn.execute(
-            "UPDATE tasks SET status = ?, current_run_id = NULL "
+            "UPDATE tasks SET status = ?, current_run_id = NULL, "
+            "block_reason = NULL "
             "WHERE id = ? AND status = 'blocked'",
             (new_status, task_id),
         )
         if cur.rowcount != 1:
             return False
+
         _append_event(
             conn, task_id, "unblocked",
-            {"status": new_status} if new_status != "ready" else None,
+            {"status": new_status},
         )
+
+        # Best-effort immediate dispatch: when the task transitions to
+        # 'ready', fire one dispatch tick so the worker picks it up
+        # without waiting for the next dispatcher interval (which can be
+        # up to 60 seconds).  Silently swallow errors — the next regular
+        # dispatcher tick is the safety net.
+        if new_status == "ready":
+            try:
+                dispatch_once(conn)
+            except Exception:
+                pass
+
         return True
 
 
