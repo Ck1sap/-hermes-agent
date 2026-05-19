@@ -387,3 +387,21 @@ def test_strict_profile_auth_disables_global_provider_state_fallback(profile_env
     monkeypatch.setenv("HERMES_PROFILE_STRICT_AUTH", "1")
 
     assert get_provider_auth_state("nous") is None
+
+
+def test_strict_profile_auth_disables_external_process_credentials(profile_env):
+    from hermes_cli.auth import (
+        AuthError,
+        resolve_external_process_provider_credentials,
+    )
+
+    with pytest.raises(AuthError) as exc_info:
+        resolve_external_process_provider_credentials(
+            "copilot-acp",
+            env={
+                "HERMES_PROFILE_STRICT_AUTH": "1",
+                "HERMES_COPILOT_ACP_COMMAND": "/bin/echo",
+            },
+        )
+
+    assert exc_info.value.code == "profile_strict_external_process_disabled"

@@ -298,13 +298,22 @@ def _looks_secret_value(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     text = value.strip().strip("'\"")
-    if len(text) < 6:
+    if not text:
         return False
-    if text.lower() in {"true", "false", "none", "null", "default"}:
+    if text.lower() in {
+        "true",
+        "false",
+        "none",
+        "null",
+        "default",
+        "changeme",
+        "change-me",
+        "placeholder",
+    }:
         return False
     if re.fullmatch(r"[0-9_.,:-]+", text):
         return False
-    return bool(re.search(r"[A-Za-z]", text) and re.search(r"[0-9/_+=.-]", text))
+    return True
 
 
 def _secret_fingerprint(value: Any) -> str | None:

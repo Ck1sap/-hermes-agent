@@ -869,8 +869,12 @@ def _global_auth_file_path() -> Optional[Path]:
     return global_root / "auth.json"
 
 
-def profile_strict_auth_enabled() -> bool:
+def profile_strict_auth_enabled(env: Optional[Dict[str, Any]] = None) -> bool:
     """Return True when routed-profile auth must not use global fallbacks."""
+    if isinstance(env, dict) and is_truthy_value(
+        str(env.get(STRICT_PROFILE_AUTH_ENV, "") or "")
+    ):
+        return True
     if is_truthy_value(os.getenv(STRICT_PROFILE_AUTH_ENV, "")):
         return True
     try:
@@ -5800,6 +5804,14 @@ def resolve_external_process_provider_credentials(
     env: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Resolve runtime details for local subprocess-backed providers."""
+    if profile_strict_auth_enabled(env):
+        raise AuthError(
+            "External-process providers are disabled for strict routed profiles. "
+            "Configure provider credentials inside the routed profile instead.",
+            provider=provider_id,
+            code="profile_strict_external_process_disabled",
+        )
+
     pconfig = PROVIDER_REGISTRY.get(provider_id)
     if not pconfig or pconfig.auth_type != "external_process":
         raise AuthError(

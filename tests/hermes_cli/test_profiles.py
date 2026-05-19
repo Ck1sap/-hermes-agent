@@ -1236,6 +1236,29 @@ class TestProfileIsolationAudit:
             for f in report["findings"]
         )
 
+    def test_audit_fails_for_shared_alphabetic_env_secret_value(self, profile_env):
+        tmp_path = profile_env
+        main_home = tmp_path / ".hermes"
+        profile_dir = create_profile("alpha-test", no_alias=True)
+        (main_home / ".env").write_text(
+            "OPENROUTER_API_KEY=supersecretvalue\n",
+            encoding="utf-8",
+        )
+        (profile_dir / ".env").write_text(
+            "OPENROUTER_API_KEY=supersecretvalue\nOTHER=profile\n",
+            encoding="utf-8",
+        )
+
+        report = audit_profile_isolation("alpha-test")
+
+        assert report["status"] == "FAIL"
+        assert any(
+            f["path"] == ".env"
+            and f["status"] == "FAIL"
+            and f.get("shared_secret_count") == 1
+            for f in report["findings"]
+        )
+
     def test_audit_fails_for_shared_auth_secret_value_even_when_json_differs(self, profile_env):
         tmp_path = profile_env
         main_home = tmp_path / ".hermes"
@@ -1270,6 +1293,29 @@ class TestProfileIsolationAudit:
             for f in report["findings"]
         )
 
+    def test_audit_fails_for_shared_alphabetic_auth_secret_value(self, profile_env):
+        tmp_path = profile_env
+        main_home = tmp_path / ".hermes"
+        profile_dir = create_profile("alpha-test", no_alias=True)
+        (main_home / "auth.json").write_text(
+            json.dumps({"providers": {"nous": {"access_token": "supersecretvalue"}}}),
+            encoding="utf-8",
+        )
+        (profile_dir / "auth.json").write_text(
+            json.dumps({"providers": {"nous": {"access_token": "supersecretvalue"}}}),
+            encoding="utf-8",
+        )
+
+        report = audit_profile_isolation("alpha-test")
+
+        assert report["status"] == "FAIL"
+        assert any(
+            f["path"] == "auth.json"
+            and f["status"] == "FAIL"
+            and f.get("shared_secret_count") == 1
+            for f in report["findings"]
+        )
+
     def test_audit_fails_for_shared_config_secret_value_even_when_yaml_differs(
         self, profile_env
     ):
@@ -1288,6 +1334,31 @@ class TestProfileIsolationAudit:
             "  default: profile-model\n"
             "  api_key: shared-inline-secret\n"
             "  provider: custom\n",
+            encoding="utf-8",
+        )
+
+        report = audit_profile_isolation("alpha-test")
+
+        assert report["status"] == "FAIL"
+        assert any(
+            f["path"] == "config.yaml"
+            and f["status"] == "FAIL"
+            and f.get("shared_secret_count") == 1
+            for f in report["findings"]
+        )
+
+    def test_audit_fails_for_shared_alphabetic_config_secret_value(
+        self, profile_env
+    ):
+        tmp_path = profile_env
+        main_home = tmp_path / ".hermes"
+        profile_dir = create_profile("alpha-test", no_alias=True)
+        (main_home / "config.yaml").write_text(
+            "providers:\n  custom:\n    api_key: supersecretvalue\n",
+            encoding="utf-8",
+        )
+        (profile_dir / "config.yaml").write_text(
+            "providers:\n  custom:\n    api_key: supersecretvalue\n",
             encoding="utf-8",
         )
 

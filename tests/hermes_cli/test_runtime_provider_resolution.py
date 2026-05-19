@@ -170,6 +170,26 @@ def test_scoped_bedrock_fails_closed_without_profile_aws_credentials(monkeypatch
         rp.resolve_runtime_provider(requested="bedrock", env={})
 
 
+def test_strict_profile_runtime_rejects_external_process_provider(monkeypatch):
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "copilot-acp")
+    monkeypatch.setattr(
+        rp,
+        "_get_model_config",
+        lambda: {"provider": "copilot-acp", "default": "copilot/model"},
+    )
+
+    with pytest.raises(rp.AuthError) as exc_info:
+        rp.resolve_runtime_provider(
+            requested="copilot-acp",
+            env={
+                "HERMES_PROFILE_STRICT_AUTH": "1",
+                "HERMES_COPILOT_ACP_COMMAND": "/bin/echo",
+            },
+        )
+
+    assert exc_info.value.code == "profile_strict_external_process_disabled"
+
+
 def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkeypatch):
     class _Entry:
         access_token = "pool-token"
