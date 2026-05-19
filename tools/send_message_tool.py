@@ -369,6 +369,20 @@ def _parse_target_ref(platform_name: str, target_ref: str):
         match = _WEIXIN_TARGET_RE.fullmatch(target_ref)
         if match:
             return match.group(1), None, True
+    if platform_name == "simplex":
+        # SimpleX chat_id is either a numeric contact ID or "group:<N>".
+        # The agent sometimes appends a base64 invitation-hash suffix
+        # (e.g. "group:1:bGlYMXIxRjNTQ3hqZHIzZg==") when it saves jobs —
+        # strip anything after the numeric group ID so the SimpleX CLI
+        # sees a clean "#<N>" reference.
+        if target_ref.startswith("group:"):
+            parts = target_ref.split(":", 2)
+            if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
+                return f"group:{parts[1]}", None, True
+            return target_ref, None, True
+        if target_ref.lstrip("-").isdigit():
+            return target_ref, None, True
+        return None, None, False
     if platform_name == "yuanbao":
         match = _YUANBAO_TARGET_RE.fullmatch(target_ref)
         if match:
@@ -583,10 +597,12 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             logger.debug("Failed to apply Slack mrkdwn formatting in _send_to_platform", exc_info=True)
 
     # Platform message length limits (from adapter class attributes)
+    from gateway.platforms.simplex import SimplexAdapter as _SimplexAdapter
     _MAX_LENGTHS = {
         Platform.TELEGRAM: TelegramAdapter.MAX_MESSAGE_LENGTH if _telegram_available else 4096,
         Platform.DISCORD: DiscordAdapter.MAX_MESSAGE_LENGTH,
         Platform.SLACK: SlackAdapter.MAX_MESSAGE_LENGTH,
+        Platform.SIMPLEX: _SimplexAdapter.MAX_MESSAGE_LENGTH,
     }
     if _feishu_available:
         _MAX_LENGTHS[Platform.FEISHU] = FeishuAdapter.MAX_MESSAGE_LENGTH
@@ -669,6 +685,10 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             last_result = result
         return last_result
 
+    # --- SimpleX: supports text + voice/file media via WebSocket adapter ---
+    if platform == Platform.SIMPLEX:
+        return await _send_simplex(pconfig.extra, chat_id, message, chunks, media_files)
+
     # --- Signal: native attachment support via JSON-RPC attachments param ---
     if platform == Platform.SIGNAL and media_files:
         last_result = None
@@ -721,7 +741,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files and not message.strip():
         return {
             "error": (
-                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao and feishu; "
+                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, simplex, weixin, signal, yuanbao and feishu; "
                 f"target {platform.value} had only media attachments"
             )
         }
@@ -729,7 +749,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files:
         warning = (
             f"MEDIA attachments were omitted for {platform.value}; "
-            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao and feishu"
+            "native send_message media delivery is currently only supported for telegram, discord, matrix, simplex, weixin, signal, yuanbao and feishu"
         )
 
     last_result = None
@@ -760,6 +780,8 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             result = await _send_bluebubbles(pconfig.extra, chat_id, chunk)
         elif platform == Platform.QQBOT:
             result = await _send_qqbot(pconfig, chat_id, chunk)
+        elif platform == Platform.SIMPLEX:
+            result = await _send_simplex(pconfig.extra, chat_id, chunk)
         elif platform == Platform.YUANBAO:
             result = await _send_yuanbao(chat_id, chunk)
         else:
@@ -1930,3 +1952,79 @@ registry.register(
     check_fn=_check_send_message,
     emoji="📨",
 )
+
+async def _send_simplex(extra, chat_id, message, chunks, media_files):
+    """Send text and/or media to SimpleX Chat via a short-lived WebSocket connection.
+
+    Creates a transient SimplexAdapter, sends all content, then disconnects.
+    SimpleX-chat supports multiple simultaneous WebSocket clients.
+    """
+    try:
+        from gateway.platforms.simplex import SimplexAdapter
+        from gateway.config import PlatformConfig
+    except ImportError as e:
+        return {"error": f"SimpleX adapter unavailable: {e}"}
+
+    pconfig = PlatformConfig()
+    pconfig.extra = dict(extra or {})
+    adapter = SimplexAdapter(pconfig)
+
+    try:
+        connected = await adapter.connect()
+        if not connected:
+            return {"error": "SimpleX: failed to connect to simplex-chat WebSocket"}
+
+        # connect() schedules _ws_listener via create_task; the actual WebSocket
+        # object (adapter._ws) is set inside that task on its first iteration.
+        # Yield to the event loop until _ws is populated (normally < 0.5s).
+        for _ in range(50):
+            if adapter._ws is not None:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            return {"error": "SimpleX: WebSocket not ready after connect()"}
+
+        last_result = None
+
+        # Send text chunks
+        for chunk in chunks:
+            if chunk.strip():
+                send_result = await adapter.send(chat_id, chunk)
+                last_result = (
+                    {"success": True, "platform": "simplex", "chat_id": chat_id}
+                    if send_result.success
+                    else {"error": send_result.error or "SimpleX send failed"}
+                )
+                if last_result.get("error"):
+                    return last_result
+
+        # Send media files
+        for media_path, is_voice in (media_files or []):
+            if not os.path.exists(media_path):
+                logger.warning("SimpleX: media file not found, skipping: %s", media_path)
+                continue
+            ext = os.path.splitext(media_path)[1].lower()
+            if is_voice and ext in _VOICE_EXTS:
+                send_result = await adapter.send_voice(chat_id, media_path)
+            elif ext in _AUDIO_EXTS:
+                send_result = await adapter.send_voice(chat_id, media_path)
+            elif ext in _IMAGE_EXTS:
+                send_result = await adapter.send_image(chat_id, f"file://{media_path}")
+            else:
+                send_result = await adapter.send_document(chat_id, media_path)
+            last_result = (
+                {"success": True, "platform": "simplex", "chat_id": chat_id}
+                if send_result.success
+                else {"error": send_result.error or "SimpleX media send failed"}
+            )
+            if last_result.get("error"):
+                return last_result
+
+        return last_result or {"success": True, "platform": "simplex", "chat_id": chat_id}
+    except Exception as e:
+        return {"error": f"SimpleX send failed: {e}"}
+    finally:
+        try:
+            await adapter.disconnect()
+        except Exception:
+            pass
