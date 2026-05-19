@@ -52,6 +52,7 @@ class TestCompressionBoundaryHook:
             compressor.last_completion_tokens = 0
             # Avoid the summary-error warning path
             compressor._last_summary_error = None
+            compressor._last_compress_aborted = False
             agent.context_compressor = compressor
 
             original_sid = agent.session_id
@@ -107,6 +108,7 @@ class TestCompressionBoundaryHook:
         compressor.last_prompt_tokens = 0
         compressor.last_completion_tokens = 0
         compressor._last_summary_error = None
+        compressor._last_compress_aborted = False
         agent.context_compressor = compressor
 
         original_sid = agent.session_id
@@ -143,6 +145,7 @@ class TestCompressionBoundaryHook:
             compressor.last_prompt_tokens = 0
             compressor.last_completion_tokens = 0
             compressor._last_summary_error = None
+            compressor._last_compress_aborted = False
             agent.context_compressor = compressor
 
             agent._compress_context(
@@ -177,6 +180,7 @@ class TestCompressionBoundaryHook:
             compressor.last_prompt_tokens = 0
             compressor.last_completion_tokens = 0
             compressor._last_summary_error = None
+            compressor._last_compress_aborted = False
             agent.context_compressor = compressor
 
             agent._compress_context(
@@ -207,6 +211,7 @@ class TestCompressionBoundaryHook:
             compressor.last_prompt_tokens = 0
             compressor.last_completion_tokens = 0
             compressor._last_summary_error = None
+            compressor._last_compress_aborted = False
 
             # Raise only on the compression-boundary call, not on earlier calls.
             def _raise_on_compression(*args, **kwargs):
