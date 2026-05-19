@@ -294,6 +294,18 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                                "two retries. Omit to use the dispatcher's "
                                "kanban.failure_limit config "
                                f"(default {kb.DEFAULT_FAILURE_LIMIT}).")
+    p_create.add_argument("--subscribe-platform", default=None,
+                          help="Auto-subscribe to notifications from this platform "
+                               "(e.g. feishu, telegram, discord)")
+    p_create.add_argument("--subscribe-chat-id", default=None,
+                          help="Chat ID for notification subscription "
+                               "(required with --subscribe-platform)")
+    p_create.add_argument("--subscribe-thread-id", default=None,
+                          help="Thread/Topic ID for notification subscription "
+                               "(optional)")
+    p_create.add_argument("--subscribe-user-id", default=None,
+                          help="User ID for notification subscription "
+                               "(optional)")
     p_create.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # --- list ---
@@ -1098,6 +1110,17 @@ def _cmd_create(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    subscribe = None
+    sub_platform = getattr(args, "subscribe_platform", None)
+    sub_chat_id = getattr(args, "subscribe_chat_id", None)
+    if sub_platform and sub_chat_id:
+        subscribe = {"platform": sub_platform, "chat_id": sub_chat_id}
+        sub_thread = getattr(args, "subscribe_thread_id", None)
+        if sub_thread:
+            subscribe["thread_id"] = sub_thread
+        sub_user = getattr(args, "subscribe_user_id", None)
+        if sub_user:
+            subscribe["user_id"] = sub_user
     with kb.connect() as conn:
         task_id = kb.create_task(
             conn,
@@ -1115,6 +1138,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             max_runtime_seconds=max_runtime,
             skills=getattr(args, "skills", None) or None,
             max_retries=max_retries,
+            subscribe=subscribe,
         )
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):

@@ -1245,6 +1245,7 @@ def create_task(
     max_runtime_seconds: Optional[int] = None,
     skills: Optional[Iterable[str]] = None,
     max_retries: Optional[int] = None,
+    subscribe: Optional[dict] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -1269,6 +1270,13 @@ def create_task(
     ``kanban-worker``. Use this to pin a task to a specialist skill
     (e.g. ``skills=["translation"]`` so the worker loads the
     translation skill regardless of the profile's default config).
+
+    ``subscribe`` is an optional dict describing a notification
+    subscription to create alongside the task. When provided, an
+    ``add_notify_sub`` call is made inside the same write transaction.
+    Expected keys: ``platform`` (required), ``chat_id`` (required),
+    ``thread_id`` (optional), ``user_id`` (optional),
+    ``notifier_profile`` (optional).
     """
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1416,6 +1424,26 @@ def create_task(
                         "skills": list(skills_list) if skills_list else None,
                     },
                 )
+                if subscribe and isinstance(subscribe, dict):
+                    platform = subscribe.get("platform")
+                    chat_id = subscribe.get("chat_id")
+                    if platform and chat_id:
+                        now_sub = int(time.time())
+                        conn.execute(
+                            """INSERT OR IGNORE INTO kanban_notify_subs
+                               (task_id, platform, chat_id, thread_id,
+                                user_id, notifier_profile, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                task_id,
+                                str(platform),
+                                str(chat_id),
+                                str(subscribe.get("thread_id") or ""),
+                                str(subscribe.get("user_id") or ""),
+                                subscribe.get("notifier_profile"),
+                                now_sub,
+                            ),
+                        )
             return task_id
         except sqlite3.IntegrityError:
             if attempt == 1:

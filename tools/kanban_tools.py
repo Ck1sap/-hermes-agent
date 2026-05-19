@@ -618,6 +618,16 @@ def _handle_create(args: dict, **kw) -> str:
     idempotency_key = args.get("idempotency_key")
     max_runtime_seconds = args.get("max_runtime_seconds")
     skills = args.get("skills")
+    # Build subscribe dict: explicit args take precedence, then env vars
+    subscribe = args.get("subscribe")
+    if subscribe is None:
+        sub_platform = os.environ.get("HERMES_NOTIFY_PLATFORM")
+        sub_chat_id = os.environ.get("HERMES_NOTIFY_CHAT_ID")
+        if sub_platform and sub_chat_id:
+            subscribe = {"platform": sub_platform, "chat_id": sub_chat_id}
+            sub_thread = os.environ.get("HERMES_NOTIFY_THREAD_ID")
+            if sub_thread:
+                subscribe["thread_id"] = sub_thread
     if isinstance(skills, str):
         # Accept a single skill name as a string for convenience.
         skills = [skills]
@@ -651,6 +661,7 @@ def _handle_create(args: dict, **kw) -> str:
                     if max_runtime_seconds is not None else None
                 ),
                 skills=skills,
+                subscribe=subscribe,
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
             )
             new_task = kb.get_task(conn, new_tid)
@@ -1074,6 +1085,38 @@ KANBAN_CREATE_SCHEMA = {
                     "The names must match skills installed on the "
                     "assignee's profile."
                 ),
+            },
+            "subscribe": {
+                "type": "object",
+                "description": (
+                    "Optional notification subscription to create alongside "
+                    "the task. When omitted, the tool auto-detects the "
+                    "current session's platform/chat/thread from environment "
+                    "variables (HERMES_NOTIFY_PLATFORM, "
+                    "HERMES_NOTIFY_CHAT_ID, HERMES_NOTIFY_THREAD_ID) set "
+                    "by the gateway. Explicit keys: platform (required), "
+                    "chat_id (required), thread_id (optional), "
+                    "user_id (optional)."
+                ),
+                "properties": {
+                    "platform": {
+                        "type": "string",
+                        "description": "Platform name (e.g. feishu, telegram, discord)"
+                    },
+                    "chat_id": {
+                        "type": "string",
+                        "description": "Chat ID for the subscription"
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Thread/Topic ID (optional)"
+                    },
+                    "user_id": {
+                        "type": "string",
+                        "description": "User ID (optional)"
+                    },
+                },
+                "required": ["platform", "chat_id"],
             },
         },
         "required": ["title", "assignee"],
