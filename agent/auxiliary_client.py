@@ -40,6 +40,7 @@ Payment / credit exhaustion fallback:
   their OpenRouter balance but has Codex OAuth or another provider available.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -67,6 +68,13 @@ if TYPE_CHECKING:
     from openai import OpenAI  # noqa: F401 — type hints only
 
 _OPENAI_CLS_CACHE: Optional[type] = None
+
+
+def _env_lookup(env: Optional[Dict[str, Any]], key: str, default: str = "") -> str:
+    if env is None:
+        return os.getenv(key, default)
+    value = env.get(key, default)
+    return "" if value is None else str(value)
 
 
 def _load_openai_cls() -> type:
@@ -428,8 +436,6 @@ _OPENROUTER_MODEL = "google/gemini-3-flash-preview"
 _NOUS_MODEL = "google/gemini-3-flash-preview"
 _NOUS_DEFAULT_BASE_URL = "https://inference-api.nousresearch.com/v1"
 _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
-_AUTH_JSON_PATH = get_hermes_home() / "auth.json"
-
 # Codex OAuth endpoint used when a caller explicitly requests
 # provider="openai-codex".  There is deliberately no hardcoded default
 # model: the set of models OpenAI accepts on this endpoint for
@@ -510,10 +516,67 @@ def _to_openai_base_url(base_url: str) -> str:
     return url
 
 
-def _select_pool_entry(provider: str) -> Tuple[bool, Optional[Any]]:
+def _scoped_auth_store_allowed(env: Optional[Dict[str, Any]]) -> bool:
+    if env is None:
+        return True
+    try:
+        from gateway.session_context import get_session_env
+
+        if get_session_env("HERMES_SESSION_AGENT_HERMES_HOME", "").strip():
+            return True
+        if get_session_env("HERMES_SESSION_AGENT_PROFILE", "").strip():
+            return False
+    except Exception:
+        pass
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        profile_home = get_hermes_home().resolve(strict=False)
+        default_home = get_default_hermes_root().resolve(strict=False)
+        return profile_home != default_home
+    except Exception:
+        return False
+
+
+def _load_scoped_auth_store(env: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not _scoped_auth_store_allowed(env):
+        return {}
+    auth_path = get_hermes_home() / "auth.json"
+    try:
+        if not auth_path.is_file():
+            return {}
+        data = json.loads(auth_path.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.debug("Auxiliary client: could not read scoped auth store %s: %s", auth_path, exc)
+        return {}
+
+
+def _load_scoped_pool(provider: str, env: Optional[Dict[str, Any]]):
+    if env is None:
+        return load_pool(provider)
+    store = _load_scoped_auth_store(env)
+    pool_data = store.get("credential_pool")
+    if not isinstance(pool_data, dict):
+        raw_entries = []
+    else:
+        raw_entries = pool_data.get(provider)
+        if not isinstance(raw_entries, list):
+            raw_entries = []
+    try:
+        from agent.credential_pool import CredentialPool, PooledCredential
+
+        entries = [PooledCredential.from_dict(provider, payload) for payload in raw_entries]
+        return CredentialPool(provider, entries)
+    except Exception as exc:
+        logger.debug("Auxiliary client: could not load scoped pool for %s: %s", provider, exc)
+        return None
+
+
+def _select_pool_entry(provider: str, env: Optional[Dict[str, Any]] = None) -> Tuple[bool, Optional[Any]]:
     """Return (pool_exists_for_provider, selected_entry)."""
     try:
-        pool = load_pool(provider)
+        pool = _load_scoped_pool(provider, env)
     except Exception as exc:
         logger.debug("Auxiliary client: could not load pool for %s: %s", provider, exc)
         return False, None
@@ -526,10 +589,10 @@ def _select_pool_entry(provider: str) -> Tuple[bool, Optional[Any]]:
         return True, None
 
 
-def _peek_pool_entry(provider: str) -> Optional[Any]:
+def _peek_pool_entry(provider: str, env: Optional[Dict[str, Any]] = None) -> Optional[Any]:
     """Best-effort current/next pool entry without mutating selection order."""
     try:
-        pool = load_pool(provider)
+        pool = _load_scoped_pool(provider, env)
     except Exception as exc:
         logger.debug("Auxiliary client: could not load pool for %s (peek): %s", provider, exc)
         return None
@@ -1210,13 +1273,13 @@ def _maybe_wrap_anthropic(
     )
 
 
-def _read_nous_auth() -> Optional[dict]:
+def _read_nous_auth(env: Optional[Dict[str, Any]] = None) -> Optional[dict]:
     """Read and validate ~/.hermes/auth.json for an active Nous provider.
 
     Returns the provider state dict if Nous is active with tokens,
     otherwise None.
     """
-    pool_present, entry = _select_pool_entry("nous")
+    pool_present, entry = _select_pool_entry("nous", env=env)
     if pool_present:
         if entry is None:
             return None
@@ -1233,9 +1296,12 @@ def _read_nous_auth() -> Optional[dict]:
         }
 
     try:
-        if not _AUTH_JSON_PATH.is_file():
+        if env is not None and not _scoped_auth_store_allowed(env):
             return None
-        data = json.loads(_AUTH_JSON_PATH.read_text())
+        auth_json_path = get_hermes_home() / "auth.json"
+        if not auth_json_path.is_file():
+            return None
+        data = json.loads(auth_json_path.read_text())
         if data.get("active_provider") != "nous":
             return None
         provider = data.get("providers", {}).get("nous", {})
@@ -1253,9 +1319,9 @@ def _nous_api_key(provider: dict) -> str:
     return provider.get("agent_key") or provider.get("access_token", "")
 
 
-def _nous_base_url() -> str:
+def _nous_base_url(env: Optional[Dict[str, Any]] = None) -> str:
     """Resolve the Nous inference base URL from env or default."""
-    return os.getenv("NOUS_INFERENCE_BASE_URL", _NOUS_DEFAULT_BASE_URL)
+    return _env_lookup(env, "NOUS_INFERENCE_BASE_URL", _NOUS_DEFAULT_BASE_URL)
 
 
 def _resolve_nous_runtime_api(*, force_refresh: bool = False) -> Optional[tuple[str, str]]:
@@ -1293,7 +1359,7 @@ def _resolve_nous_runtime_api(*, force_refresh: bool = False) -> Optional[tuple[
     return api_key, base_url
 
 
-def _resolve_xai_oauth_for_aux() -> Optional[Tuple[str, str]]:
+def _resolve_xai_oauth_for_aux(env: Optional[Dict[str, Any]] = None) -> Optional[Tuple[str, str]]:
     """Resolve a fresh xAI OAuth (api_key, base_url) for auxiliary clients.
 
     Prefer the credential pool, matching the main runtime/provider status
@@ -1309,7 +1375,7 @@ def _resolve_xai_oauth_for_aux() -> Optional[Tuple[str, str]]:
     try:
         from hermes_cli.auth import DEFAULT_XAI_OAUTH_BASE_URL
 
-        pool = load_pool("xai-oauth")
+        pool = _load_scoped_pool("xai-oauth", env)
         if pool and pool.has_credentials():
             entry = pool.select()
             if entry is not None:
@@ -1319,8 +1385,8 @@ def _resolve_xai_oauth_for_aux() -> Optional[Tuple[str, str]]:
                     or ""
                 ).strip()
                 base_url = str(
-                    os.getenv("HERMES_XAI_BASE_URL", "").strip().rstrip("/")
-                    or os.getenv("XAI_BASE_URL", "").strip().rstrip("/")
+                    _env_lookup(env, "HERMES_XAI_BASE_URL").strip().rstrip("/")
+                    or _env_lookup(env, "XAI_BASE_URL").strip().rstrip("/")
                     or getattr(entry, "runtime_base_url", None)
                     or getattr(entry, "base_url", None)
                     or DEFAULT_XAI_OAUTH_BASE_URL
@@ -1333,6 +1399,8 @@ def _resolve_xai_oauth_for_aux() -> Optional[Tuple[str, str]]:
     try:
         from hermes_cli.auth import resolve_xai_oauth_runtime_credentials
 
+        if env is not None and not _scoped_auth_store_allowed(env):
+            return None
         creds = resolve_xai_oauth_runtime_credentials()
     except Exception as exc:
         logger.debug("Auxiliary xAI OAuth runtime credential resolution failed: %s", exc)
@@ -1345,7 +1413,7 @@ def _resolve_xai_oauth_for_aux() -> Optional[Tuple[str, str]]:
     return api_key, base_url
 
 
-def _read_codex_access_token() -> Optional[str]:
+def _read_codex_access_token(env: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Read a valid, non-expired Codex OAuth access token from Hermes auth store.
 
     If a credential pool exists but currently has no selectable runtime entry
@@ -1354,13 +1422,15 @@ def _read_codex_access_token() -> Optional[str]:
     fallback-to-Codex working when the pool state is stale but the stored OAuth
     token is still valid.
     """
-    pool_present, entry = _select_pool_entry("openai-codex")
+    pool_present, entry = _select_pool_entry("openai-codex", env=env)
     if pool_present:
         token = _pool_runtime_api_key(entry)
         if token:
             return token
 
     try:
+        if env is not None and not _scoped_auth_store_allowed(env):
+            return None
         from hermes_cli.auth import _read_codex_tokens
         data = _read_codex_tokens()
         tokens = data.get("tokens", {})
@@ -1388,7 +1458,7 @@ def _read_codex_access_token() -> Optional[str]:
         return None
 
 
-def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
+def _resolve_api_key_provider(env: Optional[Dict[str, Any]] = None) -> Tuple[Optional[OpenAI], Optional[str]]:
     """Try each API-key provider in PROVIDER_REGISTRY order.
 
     Returns (client, model) for the first provider with usable runtime
@@ -1413,9 +1483,9 @@ def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
                     continue
             except ImportError:
                 pass
-            return _try_anthropic()
+                return _try_anthropic(env=env)
 
-        pool_present, entry = _select_pool_entry(provider_id)
+        pool_present, entry = _select_pool_entry(provider_id, env=env)
         if pool_present:
             api_key = _pool_runtime_api_key(entry)
             if not api_key:
@@ -1453,7 +1523,7 @@ def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
             _client = _maybe_wrap_anthropic(_client, model, api_key, raw_base_url)
             return _client, model
 
-        creds = resolve_api_key_provider_credentials(provider_id)
+        creds = resolve_api_key_provider_credentials(provider_id, env=env)
         api_key = str(creds.get("api_key", "")).strip()
         if not api_key:
             continue
@@ -1497,8 +1567,12 @@ def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
 
 
 
-def _try_openrouter(explicit_api_key: str = None, model: str = None) -> Tuple[Optional[OpenAI], Optional[str]]:
-    pool_present, entry = _select_pool_entry("openrouter")
+def _try_openrouter(
+    explicit_api_key: str = None,
+    model: str = None,
+    env: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[OpenAI], Optional[str]]:
+    pool_present, entry = _select_pool_entry("openrouter", env=env)
     if pool_present:
         or_key = explicit_api_key or _pool_runtime_api_key(entry)
         if not or_key:
@@ -1509,7 +1583,7 @@ def _try_openrouter(explicit_api_key: str = None, model: str = None) -> Tuple[Op
         return OpenAI(api_key=or_key, base_url=base_url,
                        default_headers=build_or_headers()), model or _OPENROUTER_MODEL
 
-    or_key = explicit_api_key or os.getenv("OPENROUTER_API_KEY")
+    or_key = explicit_api_key or _env_lookup(env, "OPENROUTER_API_KEY").strip()
     if not or_key:
         _mark_provider_unhealthy("openrouter", ttl=60)
         return None, None
@@ -1518,20 +1592,23 @@ def _try_openrouter(explicit_api_key: str = None, model: str = None) -> Tuple[Op
                    default_headers=build_or_headers()), model or _OPENROUTER_MODEL
 
 
-def _describe_openrouter_unavailable() -> str:
+def _describe_openrouter_unavailable(env: Optional[Dict[str, Any]] = None) -> str:
     """Return a more precise OpenRouter auth failure reason for logs."""
-    pool_present, entry = _select_pool_entry("openrouter")
+    pool_present, entry = _select_pool_entry("openrouter", env=env)
     if pool_present:
         if entry is None:
             return "OpenRouter credential pool has no usable entries (credentials may be exhausted)"
         if not _pool_runtime_api_key(entry):
             return "OpenRouter credential pool entry is missing a runtime API key"
-    if not str(os.getenv("OPENROUTER_API_KEY") or "").strip():
+    if not _env_lookup(env, "OPENROUTER_API_KEY").strip():
         return "OPENROUTER_API_KEY not set"
     return "no usable OpenRouter credentials found"
 
 
-def _try_nous(vision: bool = False) -> Tuple[Optional[OpenAI], Optional[str]]:
+def _try_nous(
+    vision: bool = False,
+    env: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[OpenAI], Optional[str]]:
     # Check cross-session rate limit guard before attempting Nous —
     # if another session already recorded a 429, skip Nous entirely
     # to avoid piling more requests onto the tapped RPH bucket.
@@ -1548,8 +1625,12 @@ def _try_nous(vision: bool = False) -> Tuple[Optional[OpenAI], Optional[str]]:
     except Exception:
         pass
 
-    nous = _read_nous_auth()
-    runtime = _resolve_nous_runtime_api(force_refresh=False)
+    nous = _read_nous_auth(env=env)
+    runtime = (
+        _resolve_nous_runtime_api(force_refresh=False)
+        if env is None or nous
+        else None
+    )
     if runtime is None and not nous:
         logger.warning(
             "Auxiliary Nous client unavailable: no Nous authentication found "
@@ -1602,7 +1683,7 @@ def _try_nous(vision: bool = False) -> Tuple[Optional[OpenAI], Optional[str]]:
         api_key, base_url = runtime
     else:
         api_key = _nous_api_key(nous or {})
-        base_url = str((nous or {}).get("inference_base_url") or _nous_base_url()).rstrip("/")
+        base_url = str((nous or {}).get("inference_base_url") or _nous_base_url(env)).rstrip("/")
     return (
         OpenAI(
             api_key=api_key,
@@ -1693,7 +1774,7 @@ def clear_runtime_main() -> None:
     _RUNTIME_MAIN_MODEL = ""
 
 
-def _resolve_custom_runtime() -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _resolve_custom_runtime(env: Optional[Dict[str, Any]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Resolve the active custom/main endpoint the same way the main CLI does.
 
     This covers both env-driven OPENAI_BASE_URL setups and config-saved custom
@@ -1703,14 +1784,14 @@ def _resolve_custom_runtime() -> Tuple[Optional[str], Optional[str], Optional[st
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
 
-        runtime = resolve_runtime_provider(requested="custom")
+        runtime = resolve_runtime_provider(requested="custom", env=env)
     except Exception as exc:
         logger.debug("Auxiliary client: custom runtime resolution failed: %s", exc)
         runtime = None
 
     if not isinstance(runtime, dict):
-        openai_base = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
-        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        openai_base = _env_lookup(env, "OPENAI_BASE_URL").strip().rstrip("/")
+        openai_key = _env_lookup(env, "OPENAI_API_KEY").strip()
         if not openai_base:
             return None, None, None
         runtime = {
@@ -1795,8 +1876,8 @@ def _validate_base_url(base_url: str) -> None:
         ) from exc
 
 
-def _try_custom_endpoint() -> Tuple[Optional[Any], Optional[str]]:
-    runtime = _resolve_custom_runtime()
+def _try_custom_endpoint(env: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Any], Optional[str]]:
+    runtime = _resolve_custom_runtime(env=env)
     if len(runtime) == 2:
         custom_base, custom_key = runtime
         custom_mode = None
@@ -1839,7 +1920,10 @@ def _try_custom_endpoint() -> Tuple[Optional[Any], Optional[str]]:
     return _fallback_client, model
 
 
-def _build_xai_oauth_aux_client(model: str) -> Tuple[Optional[Any], Optional[str]]:
+def _build_xai_oauth_aux_client(
+    model: str,
+    env: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Any], Optional[str]]:
     """Build a CodexAuxiliaryClient for an xAI Grok OAuth-authenticated session.
 
     xAI's ``/v1/responses`` endpoint speaks the OpenAI Responses API, so we
@@ -1856,7 +1940,7 @@ def _build_xai_oauth_aux_client(model: str) -> Tuple[Optional[Any], Optional[str
             "pass model explicitly (auxiliary.<task>.model in config.yaml)."
         )
         return None, None
-    resolved = _resolve_xai_oauth_for_aux()
+    resolved = _resolve_xai_oauth_for_aux(env=env)
     if resolved is None:
         return None, None
     api_key, base_url = resolved
@@ -1865,7 +1949,10 @@ def _build_xai_oauth_aux_client(model: str) -> Tuple[Optional[Any], Optional[str
     return CodexAuxiliaryClient(real_client, model), model
 
 
-def _build_codex_client(model: str) -> Tuple[Optional[Any], Optional[str]]:
+def _build_codex_client(
+    model: str,
+    env: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Any], Optional[str]]:
     """Build a CodexAuxiliaryClient for an explicitly-requested model.
 
     There is no auto-selection of the Codex model: the ChatGPT-account
@@ -1882,18 +1969,18 @@ def _build_codex_client(model: str) -> Tuple[Optional[Any], Optional[str]]:
             "pass model explicitly (auxiliary.<task>.model in config.yaml)."
         )
         return None, None
-    pool_present, entry = _select_pool_entry("openai-codex")
+    pool_present, entry = _select_pool_entry("openai-codex", env=env)
     if pool_present:
         codex_token = _pool_runtime_api_key(entry)
         if codex_token:
             base_url = _pool_runtime_base_url(entry, _CODEX_AUX_BASE_URL) or _CODEX_AUX_BASE_URL
         else:
-            codex_token = _read_codex_access_token()
+            codex_token = _read_codex_access_token(env=env)
             if not codex_token:
                 return None, None
             base_url = _CODEX_AUX_BASE_URL
     else:
-        codex_token = _read_codex_access_token()
+        codex_token = _read_codex_access_token(env=env)
         if not codex_token:
             return None, None
         base_url = _CODEX_AUX_BASE_URL
@@ -1912,6 +1999,7 @@ def _try_azure_foundry(
     explicit_api_key: Optional[str] = None,
     explicit_base_url: Optional[str] = None,
     api_mode: Optional[str] = None,
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Resolve an Azure Foundry auxiliary client via the runtime resolver.
 
@@ -1957,6 +2045,7 @@ def _try_azure_foundry(
             explicit_api_key=explicit_api_key,
             explicit_base_url=explicit_base_url,
             target_model=model,
+            env=env,
         )
     except AuthError as exc:
         logger.debug("Auxiliary azure-foundry: %s", exc)
@@ -2020,20 +2109,35 @@ def _try_azure_foundry(
     return client, final_model
 
 
-def _try_anthropic(explicit_api_key: str = None) -> Tuple[Optional[Any], Optional[str]]:
+def _try_anthropic(
+    explicit_api_key: str = None,
+    env: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Any], Optional[str]]:
     try:
         from agent.anthropic_adapter import build_anthropic_client, resolve_anthropic_token
     except ImportError:
         return None, None
 
-    pool_present, entry = _select_pool_entry("anthropic")
+    pool_present, entry = _select_pool_entry("anthropic", env=env)
     if pool_present:
         if entry is None:
             return None, None
         token = explicit_api_key or _pool_runtime_api_key(entry)
     else:
         entry = None
-        token = explicit_api_key or resolve_anthropic_token()
+        token = explicit_api_key
+        if not token:
+            if env is None:
+                token = resolve_anthropic_token()
+            else:
+                try:
+                    from hermes_cli.auth import PROVIDER_REGISTRY
+                    for env_name in PROVIDER_REGISTRY["anthropic"].api_key_env_vars:
+                        token = _env_lookup(env, env_name).strip()
+                        if token:
+                            break
+                except Exception:
+                    token = ""
     if not token:
         return None, None
 
@@ -2104,6 +2208,47 @@ def _normalize_main_runtime(main_runtime: Optional[Dict[str, Any]]) -> Dict[str,
     return normalized
 
 
+def _runtime_env_cache_key(env: Optional[Dict[str, Any]]) -> tuple:
+    if env is None:
+        return ()
+    try:
+        from hermes_constants import get_hermes_home
+        home = str(get_hermes_home())
+    except Exception:
+        home = ""
+    items = sorted((str(k), "" if v is None else str(v)) for k, v in env.items())
+    payload = json.dumps(items, separators=(",", ":"), ensure_ascii=True)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return (home, digest)
+
+
+def _effective_runtime_env(env: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if env is not None:
+        return env
+    try:
+        from gateway.session_context import get_runtime_env
+        runtime_env = get_runtime_env()
+        if runtime_env is not None:
+            return runtime_env
+    except Exception:
+        pass
+    try:
+        from gateway.session_context import get_session_env
+        profile_home = get_session_env("HERMES_SESSION_AGENT_HERMES_HOME", "").strip()
+        profile = get_session_env("HERMES_SESSION_AGENT_PROFILE", "").strip()
+        if profile_home:
+            from hermes_cli.env_loader import read_hermes_dotenv_values
+            runtime_env = read_hermes_dotenv_values(hermes_home=Path(profile_home))
+            runtime_env["HERMES_PROFILE_STRICT_AUTH"] = "1"
+            runtime_env["HERMES_HOME"] = profile_home
+            return runtime_env
+        if profile:
+            return {"HERMES_PROFILE_STRICT_AUTH": "1"}
+    except Exception:
+        pass
+    return None
+
+
 def _get_provider_chain() -> List[tuple]:
     """Return the ordered provider detection chain.
 
@@ -2123,6 +2268,15 @@ def _get_provider_chain() -> List[tuple]:
         ("local/custom", _try_custom_endpoint),
         ("api-key", _resolve_api_key_provider),
     ]
+
+
+_ENV_AWARE_PROVIDER_CHAIN_LABELS = {"openrouter", "nous", "local/custom", "api-key"}
+
+
+def _try_provider_chain_entry(label: str, try_fn, env: Optional[Dict[str, Any]] = None):
+    if env is None or label not in _ENV_AWARE_PROVIDER_CHAIN_LABELS:
+        return try_fn()
+    return try_fn(env=env)
 
 
 # ── Auxiliary "recently 402'd" unhealthy-provider cache ────────────────────
@@ -2450,6 +2604,7 @@ def _pool_cache_hint(
     provider: str,
     *,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Return a stable cache discriminator for pooled providers."""
     normalized = _normalize_aux_provider(provider)
@@ -2458,7 +2613,7 @@ def _pool_cache_hint(
         normalized = _normalize_aux_provider(runtime.get("provider") or _read_main_provider())
     if normalized in {"", "auto", "custom"}:
         return ""
-    entry = _peek_pool_entry(normalized)
+    entry = _peek_pool_entry(normalized, env=env)
     if entry is None:
         return ""
     entry_id = str(getattr(entry, "id", "") or "").strip()
@@ -2496,11 +2651,15 @@ def _recoverable_pool_provider(resolved_provider: str, client: Any) -> Optional[
     return None
 
 
-def _recover_provider_pool(provider: str, exc: Exception) -> bool:
+def _recover_provider_pool(
+    provider: str,
+    exc: Exception,
+    env: Optional[Dict[str, Any]] = None,
+) -> bool:
     """Try same-provider credential-pool recovery for auxiliary calls."""
     normalized = _normalize_aux_provider(provider)
     try:
-        pool = load_pool(normalized)
+        pool = _load_scoped_pool(normalized, env)
     except Exception as load_exc:
         logger.debug("Auxiliary client: could not load pool for %s recovery: %s", normalized, load_exc)
         return False
@@ -2545,6 +2704,7 @@ def _retry_same_provider_sync(
     resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str],
     main_runtime: Optional[Dict[str, Any]],
+    env: Optional[Dict[str, Any]],
     final_model: Optional[str],
     messages: list,
     temperature: Optional[float],
@@ -2560,6 +2720,7 @@ def _retry_same_provider_sync(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             async_mode=False,
+            env=env,
         )
     else:
         retry_client, retry_model = _get_cached_client(
@@ -2569,6 +2730,7 @@ def _retry_same_provider_sync(
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
             main_runtime=main_runtime,
+            env=env,
         )
     if retry_client is None:
         raise RuntimeError(
@@ -2602,6 +2764,8 @@ async def _retry_same_provider_async(
     resolved_base_url: Optional[str],
     resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str],
+    main_runtime: Optional[Dict[str, Any]],
+    env: Optional[Dict[str, Any]],
     final_model: Optional[str],
     messages: list,
     temperature: Optional[float],
@@ -2617,6 +2781,7 @@ async def _retry_same_provider_async(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             async_mode=True,
+            env=env,
         )
     else:
         retry_client, retry_model = _get_cached_client(
@@ -2626,6 +2791,8 @@ async def _retry_same_provider_async(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
+            main_runtime=main_runtime,
+            env=env,
         )
     if retry_client is None:
         raise RuntimeError(
@@ -2651,13 +2818,18 @@ async def _retry_same_provider_async(
     )
 
 
-def _refresh_provider_credentials(provider: str) -> bool:
+def _refresh_provider_credentials(
+    provider: str,
+    env: Optional[Dict[str, Any]] = None,
+) -> bool:
     """Refresh short-lived credentials for OAuth-backed auxiliary providers."""
     normalized = _normalize_aux_provider(provider)
     try:
         if normalized == "openai-codex":
             from hermes_cli.auth import resolve_codex_runtime_credentials
 
+            if env is not None and not _scoped_auth_store_allowed(env):
+                return False
             creds = resolve_codex_runtime_credentials(force_refresh=True)
             if not str(creds.get("api_key", "") or "").strip():
                 return False
@@ -2669,6 +2841,8 @@ def _refresh_provider_credentials(provider: str) -> bool:
                 resolve_nous_runtime_credentials,
             )
 
+            if env is not None and _read_nous_auth(env=env) is None:
+                return False
             creds = resolve_nous_runtime_credentials(
                 min_key_ttl_seconds=max(60, int(os.getenv("HERMES_NOUS_MIN_KEY_TTL_SECONDS", "1800"))),
                 timeout_seconds=float(os.getenv("HERMES_NOUS_TIMEOUT_SECONDS", "15")),
@@ -2681,9 +2855,9 @@ def _refresh_provider_credentials(provider: str) -> bool:
         if normalized == "anthropic":
             from agent.anthropic_adapter import read_claude_code_credentials, _refresh_oauth_token, resolve_anthropic_token
 
-            creds = read_claude_code_credentials()
+            creds = read_claude_code_credentials() if env is None else None
             token = _refresh_oauth_token(creds) if isinstance(creds, dict) and creds.get("refreshToken") else None
-            if not str(token or "").strip():
+            if not str(token or "").strip() and env is None:
                 token = resolve_anthropic_token()
             if not str(token or "").strip():
                 return False
@@ -2699,6 +2873,7 @@ def _try_payment_fallback(
     failed_provider: str,
     task: str = None,
     reason: str = "payment error",
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Try alternative providers after a payment/credit or connection error.
 
@@ -2730,7 +2905,7 @@ def _try_payment_fallback(
             _log_skip_unhealthy(label, task)
             tried.append(f"{label} (unhealthy)")
             continue
-        client, model = try_fn()
+        client, model = _try_provider_chain_entry(label, try_fn, env=env)
         if client is not None:
             logger.info(
                 "Auxiliary %s: %s on %s — falling back to %s (%s)",
@@ -2750,6 +2925,7 @@ def _try_main_agent_model_fallback(
     failed_provider: str,
     task: str = None,
     reason: str = "error",
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Last-resort fallback to the user's main agent provider + model.
 
@@ -2780,6 +2956,7 @@ def _try_main_agent_model_fallback(
     try:
         client, resolved_model = resolve_provider_client(
             provider=main_provider, model=main_model,
+            env=env,
         )
     except Exception:
         client, resolved_model = None, None
@@ -2799,6 +2976,7 @@ def _try_configured_fallback_chain(
     task: str,
     failed_provider: str,
     reason: str = "error",
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Try user-configured fallback_chain for a specific auxiliary task.
 
@@ -2834,7 +3012,7 @@ def _try_configured_fallback_chain(
 
         try:
             fb_client = _resolve_single_provider(
-                fb_provider, fb_model, fb_base_url, fb_api_key)
+                fb_provider, fb_model, fb_base_url, fb_api_key, env=env)
         except Exception:
             fb_client = None
 
@@ -2859,6 +3037,7 @@ def _resolve_single_provider(
     model: Optional[str] = None,
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
+    env: Optional[Dict[str, Any]] = None,
 ) -> Optional[Any]:
     """Resolve a single provider entry from fallback_chain to an OpenAI client.
 
@@ -2868,12 +3047,16 @@ def _resolve_single_provider(
     client, resolved_model = resolve_provider_client(
         provider=provider,
         model=model,
-        base_url=base_url,
-        api_key=api_key,
+        explicit_base_url=base_url,
+        explicit_api_key=api_key,
+        env=env,
     )
     return client
 
-def _resolve_auto(main_runtime: Optional[Dict[str, Any]] = None) -> Tuple[Optional[OpenAI], Optional[str]]:
+def _resolve_auto(
+    main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[OpenAI], Optional[str]]:
     """Full auto-detection chain.
 
     Priority:
@@ -2948,6 +3131,7 @@ def _resolve_auto(main_runtime: Optional[Dict[str, Any]] = None) -> Tuple[Option
                 explicit_base_url=explicit_base_url,
                 explicit_api_key=explicit_api_key,
                 api_mode=runtime_api_mode or None,
+                env=env,
             )
             if client is not None:
                 logger.info("Auxiliary auto-detect: using main provider %s (%s)",
@@ -2961,7 +3145,7 @@ def _resolve_auto(main_runtime: Optional[Dict[str, Any]] = None) -> Tuple[Option
             _log_skip_unhealthy(label)
             tried.append(f"{label} (unhealthy)")
             continue
-        client, model = try_fn()
+        client, model = _try_provider_chain_entry(label, try_fn, env=env)
         if client is not None:
             if tried:
                 logger.info("Auxiliary auto-detect: using %s (%s) — skipped: %s",
@@ -3071,6 +3255,7 @@ def resolve_provider_client(
     explicit_api_key: str = None,
     api_mode: str = None,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Central router: given a provider name and optional model, return a
@@ -3103,6 +3288,7 @@ def resolve_provider_client(
     Returns:
         (client, resolved_model) or (None, None) if auth is unavailable.
     """
+    env = _effective_runtime_env(env)
     _validate_proxy_env_urls()
     # Preserve the original provider name before alias normalization so a
     # user-declared ``custom_providers`` entry whose name coincidentally
@@ -3164,7 +3350,7 @@ def resolve_provider_client(
 
     # ── Auto: try all providers in priority order ────────────────────
     if provider == "auto":
-        client, resolved = _resolve_auto(main_runtime=main_runtime)
+        client, resolved = _resolve_auto(main_runtime=main_runtime, env=env)
         if client is None:
             return None, None
         # When auto-detection lands on a non-OpenRouter provider (e.g. a
@@ -3182,11 +3368,11 @@ def resolve_provider_client(
 
     # ── OpenRouter ───────────────────────────────────────────
     if provider == "openrouter":
-        client, default = _try_openrouter(explicit_api_key=explicit_api_key)
+        client, default = _try_openrouter(explicit_api_key=explicit_api_key, env=env)
         if client is None:
             logger.warning(
                 "resolve_provider_client: openrouter requested but %s",
-                _describe_openrouter_unavailable(),
+                _describe_openrouter_unavailable(env=env),
             )
             return None, None
         final_model = _normalize_resolved_model(model or default, provider)
@@ -3201,7 +3387,7 @@ def resolve_provider_client(
             model in _PROVIDER_VISION_MODELS.values()
             or (model or "").strip().lower() == "mimo-v2-omni"
         )
-        client, default = _try_nous(vision=_is_vision)
+        client, default = _try_nous(vision=_is_vision, env=env)
         if client is None:
             logger.warning("resolve_provider_client: nous requested "
                            "but Nous Portal not configured (run: hermes auth)")
@@ -3222,7 +3408,7 @@ def resolve_provider_client(
         if raw_codex:
             # Return the raw OpenAI client for callers that need direct
             # access to responses.stream() (e.g., the main agent loop).
-            codex_token = _read_codex_access_token()
+            codex_token = _read_codex_access_token(env=env)
             if not codex_token:
                 logger.warning("resolve_provider_client: openai-codex requested "
                                "but no Codex OAuth token found (run: hermes model)")
@@ -3235,7 +3421,7 @@ def resolve_provider_client(
             )
             return (raw_client, final_model)
         # Standard path: wrap in CodexAuxiliaryClient adapter
-        client, default = _build_codex_client(model)
+        client, default = _build_codex_client(model, env=env)
         if client is None:
             logger.warning("resolve_provider_client: openai-codex requested "
                            "but no Codex OAuth token found (run: hermes model)")
@@ -3253,7 +3439,7 @@ def resolve_provider_client(
     # OpenRouter / Nous bills for side tasks they thought were running on
     # their xAI subscription.
     if provider == "xai-oauth":
-        client, default = _build_xai_oauth_aux_client(model)
+        client, default = _build_xai_oauth_aux_client(model, env=env)
         if client is None:
             logger.warning(
                 "resolve_provider_client: xai-oauth requested but no xAI "
@@ -3268,17 +3454,21 @@ def resolve_provider_client(
     if provider == "custom":
         if explicit_base_url:
             custom_base = _to_openai_base_url(explicit_base_url).strip()
-            custom_key = (
-                (explicit_api_key or "").strip()
-                or os.getenv("OPENAI_API_KEY", "").strip()
-                or "no-key-required"  # local servers don't need auth
-            )
+            custom_key = (explicit_api_key or "").strip()
             if not custom_base:
                 logger.warning(
                     "resolve_provider_client: explicit custom endpoint requested "
                     "but base_url is empty"
                 )
                 return None, None
+            if not custom_key and base_url_host_matches(custom_base, "ollama.com"):
+                custom_key = _env_lookup(env, "OLLAMA_API_KEY").strip()
+            if not custom_key:
+                custom_key = _env_lookup(env, "OPENAI_API_KEY").strip()
+            if not custom_key:
+                if base_url_host_matches(custom_base, "ollama.com"):
+                    return None, None
+                custom_key = "no-key-required"  # local servers don't need auth
             final_model = _normalize_resolved_model(
                 model or (main_runtime.get("model") if main_runtime else None) or "gpt-4o-mini",
                 provider,
@@ -3313,7 +3503,7 @@ def resolve_provider_client(
         # Try custom first, then API-key providers (Codex excluded here:
         # falling through to Codex with no model is a stale-constant trap).
         for try_fn in (_try_custom_endpoint, _resolve_api_key_provider):
-            client, default = try_fn()
+            client, default = try_fn(env=env)
             if client is not None:
                 final_model = _normalize_resolved_model(model or default, provider)
                 _cbase = str(getattr(client, "base_url", "") or "")
@@ -3341,15 +3531,23 @@ def resolve_provider_client(
         # still defer to the built-in per `_get_named_custom_provider`'s guard.
         custom_entry = None
         if original_provider and original_provider != provider:
-            custom_entry = _get_named_custom_provider(original_provider)
+            custom_entry = _get_named_custom_provider(original_provider, env=env)
         if custom_entry is None:
-            custom_entry = _get_named_custom_provider(provider)
+            custom_entry = _get_named_custom_provider(provider, env=env)
         if custom_entry:
             custom_base = custom_entry.get("base_url", "").strip()
             custom_key = custom_entry.get("api_key", "").strip()
             custom_key_env = (custom_entry.get("key_env") or custom_entry.get("api_key_env") or "").strip()
             if not custom_key and custom_key_env:
-                custom_key = os.getenv(custom_key_env, "").strip()
+                custom_key = _env_lookup(env, custom_key_env).strip()
+            if env is not None and custom_key_env and not custom_key:
+                logger.debug(
+                    "resolve_provider_client: named custom provider %r skipped "
+                    "because key_env %s is absent from scoped runtime env",
+                    custom_entry.get("name") or provider,
+                    custom_key_env,
+                )
+                return None, None
             custom_key = custom_key or "no-key-required"
             if custom_key == "no-key-required":
                 logger.warning(
@@ -3455,6 +3653,7 @@ def resolve_provider_client(
             explicit_api_key=explicit_api_key,
             explicit_base_url=explicit_base_url,
             api_mode=api_mode,
+            env=env,
         )
         if client is None:
             logger.warning(
@@ -3485,14 +3684,14 @@ def resolve_provider_client(
 
     if pconfig.auth_type == "api_key":
         if provider == "anthropic":
-            client, default_model = _try_anthropic(explicit_api_key=explicit_api_key)
+            client, default_model = _try_anthropic(explicit_api_key=explicit_api_key, env=env)
             if client is None:
                 logger.warning("resolve_provider_client: anthropic requested but no Anthropic credentials found")
                 return None, None
             final_model = _normalize_resolved_model(model or default_model, provider)
             return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode else (client, final_model))
 
-        creds = resolve_api_key_provider_credentials(provider)
+        creds = resolve_api_key_provider_credentials(provider, env=env)
         api_key = str(creds.get("api_key", "")).strip()
         # Honour an explicit api_key override (e.g. from a fallback_model entry
         # or a custom_providers entry) so callers that pass an explicit
@@ -3660,11 +3859,11 @@ def resolve_provider_client(
     elif pconfig.auth_type in {"oauth_device_code", "oauth_external"}:
         # OAuth providers — route through their specific try functions
         if provider == "nous":
-            return resolve_provider_client("nous", model, async_mode)
+            return resolve_provider_client("nous", model, async_mode, env=env)
         if provider == "openai-codex":
-            return resolve_provider_client("openai-codex", model, async_mode)
+            return resolve_provider_client("openai-codex", model, async_mode, env=env)
         if provider == "xai-oauth":
-            return resolve_provider_client("xai-oauth", model, async_mode)
+            return resolve_provider_client("xai-oauth", model, async_mode, env=env)
         # Other OAuth providers not directly supported
         logger.warning("resolve_provider_client: OAuth provider %s not "
                        "directly supported, try 'auto'", provider)
@@ -3681,6 +3880,7 @@ def get_text_auxiliary_client(
     task: str = "",
     *,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[OpenAI], Optional[str]]:
     """Return (client, default_model_slug) for text-only auxiliary tasks.
 
@@ -3699,10 +3899,16 @@ def get_text_auxiliary_client(
         explicit_api_key=api_key,
         api_mode=api_mode,
         main_runtime=main_runtime,
+        env=env,
     )
 
 
-def get_async_text_auxiliary_client(task: str = "", *, main_runtime: Optional[Dict[str, Any]] = None):
+def get_async_text_auxiliary_client(
+    task: str = "",
+    *,
+    main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
+):
     """Return (async_client, model_slug) for async consumers.
 
     For standard providers returns (AsyncOpenAI, model). For Codex returns
@@ -3718,6 +3924,7 @@ def get_async_text_auxiliary_client(task: str = "", *, main_runtime: Optional[Di
         explicit_api_key=api_key,
         api_mode=api_mode,
         main_runtime=main_runtime,
+        env=env,
     )
 
 
@@ -3734,31 +3941,35 @@ def _normalize_vision_provider(provider: Optional[str]) -> str:
 def _resolve_strict_vision_backend(
     provider: str,
     model: Optional[str] = None,
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     provider = _normalize_vision_provider(provider)
     if provider == "copilot":
-        return resolve_provider_client("copilot", model, is_vision=True)
+        return resolve_provider_client("copilot", model, env=env, is_vision=True)
     if provider == "openrouter":
-        return _try_openrouter(model=model)
+        return _try_openrouter(model=model, env=env)
     if provider == "nous":
-        return _try_nous(vision=True)
+        return _try_nous(vision=True, env=env)
     if provider == "openai-codex":
         # Route through resolve_provider_client so the caller's explicit
         # model is used.  There is no safe default Codex model (shifting
         # allow-list); callers must specify via auxiliary.<task>.model.
-        return resolve_provider_client("openai-codex", model, is_vision=True)
+        return resolve_provider_client("openai-codex", model, env=env, is_vision=True)
     if provider == "anthropic":
-        return _try_anthropic()
+        return _try_anthropic(env=env)
     if provider == "custom":
-        return _try_custom_endpoint()
+        return _try_custom_endpoint(env=env)
     return None, None
 
 
-def _strict_vision_backend_available(provider: str) -> bool:
-    return _resolve_strict_vision_backend(provider)[0] is not None
+def _strict_vision_backend_available(
+    provider: str,
+    env: Optional[Dict[str, Any]] = None,
+) -> bool:
+    return _resolve_strict_vision_backend(provider, env=env)[0] is not None
 
 
-def get_available_vision_backends() -> List[str]:
+def get_available_vision_backends(env: Optional[Dict[str, Any]] = None) -> List[str]:
     """Return the currently available vision backends in auto-selection order.
 
     Order: active provider → OpenRouter → Nous → stop.  This is the single
@@ -3770,15 +3981,15 @@ def get_available_vision_backends() -> List[str]:
     main_provider = _read_main_provider()
     if main_provider and main_provider not in {"auto", ""}:
         if main_provider in _VISION_AUTO_PROVIDER_ORDER:
-            if _strict_vision_backend_available(main_provider):
+            if _strict_vision_backend_available(main_provider, env=env):
                 available.append(main_provider)
         else:
-            client, _ = resolve_provider_client(main_provider, _read_main_model())
+            client, _ = resolve_provider_client(main_provider, _read_main_model(), env=env)
             if client is not None:
                 available.append(main_provider)
     # 2. OpenRouter, 3. Nous — skip if already covered by main provider.
     for p in _VISION_AUTO_PROVIDER_ORDER:
-        if p not in available and _strict_vision_backend_available(p):
+        if p not in available and _strict_vision_backend_available(p, env=env):
             available.append(p)
     return available
 
@@ -3790,6 +4001,7 @@ def resolve_vision_provider_client(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     async_mode: bool = False,
+    env: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[str], Optional[Any], Optional[str]]:
     """Resolve the client actually used for vision tasks.
 
@@ -3823,6 +4035,7 @@ def resolve_vision_provider_client(
             explicit_base_url=resolved_base_url,
             explicit_api_key=resolved_api_key,
             api_mode=resolved_api_mode,
+            env=env,
         )
         if client is None:
             return provider_for_base_override, None, None
@@ -3846,7 +4059,7 @@ def resolve_vision_provider_client(
             vision_model = _PROVIDER_VISION_MODELS.get(main_provider, main_model)
             if main_provider == "nous":
                 sync_client, default_model = _resolve_strict_vision_backend(
-                    main_provider, vision_model
+                    main_provider, vision_model, env=env
                 )
                 if sync_client is not None:
                     logger.info(
@@ -3871,6 +4084,7 @@ def resolve_vision_provider_client(
                 rpc_client, rpc_model = resolve_provider_client(
                     main_provider, vision_model,
                     api_mode=resolved_api_mode,
+                    env=env,
                     is_vision=True)
                 if rpc_client is not None:
                     logger.info(
@@ -3885,7 +4099,7 @@ def resolve_vision_provider_client(
         for candidate in _VISION_AUTO_PROVIDER_ORDER:
             if candidate == main_provider:
                 continue  # already tried above
-            sync_client, default_model = _resolve_strict_vision_backend(candidate)
+            sync_client, default_model = _resolve_strict_vision_backend(candidate, env=env)
             if sync_client is not None:
                 return _finalize(candidate, sync_client, default_model)
 
@@ -3894,7 +4108,7 @@ def resolve_vision_provider_client(
 
     if requested in _VISION_AUTO_PROVIDER_ORDER:
         sync_client, default_model = _resolve_strict_vision_backend(
-            requested, resolved_model
+            requested, resolved_model, env=env
         )
         return _finalize(requested, sync_client, default_model)
 
@@ -3913,6 +4127,7 @@ def resolve_vision_provider_client(
                 base_url=_zai_url,
                 api_key=resolved_api_key or None,
                 api_mode="chat_completions",
+                env=env,
                 is_vision=True,
             )
             if client is not None:
@@ -3920,6 +4135,7 @@ def resolve_vision_provider_client(
         # Fallback: try without explicit base_url (old behavior)
         client, final_model = _get_cached_client(requested, resolved_model, async_mode,
                                                  api_mode=resolved_api_mode,
+                                                 env=env,
                                                  is_vision=True)
         if client is None:
             return requested, None, None
@@ -3927,6 +4143,7 @@ def resolve_vision_provider_client(
 
     client, final_model = _get_cached_client(requested, resolved_model, async_mode,
                                              api_mode=resolved_api_mode,
+                                             env=env,
                                              is_vision=True)
     if client is None:
         return requested, None, None
@@ -3973,7 +4190,7 @@ def auxiliary_max_tokens_param(value: int) -> dict:
 # Every auxiliary LLM consumer should use these instead of manually
 # constructing clients and calling .chat.completions.create().
 
-# Client cache: (provider, async_mode, base_url, api_key, api_mode, runtime_key) -> (client, default_model, loop)
+# Client cache: (provider, async_mode, base_url, api_key, api_mode, runtime_key, env_key) -> (client, default_model, loop)
 # NOTE: loop identity is NOT part of the key.  On async cache hits we check
 # whether the cached loop is the *current* loop; if not, the stale entry is
 # replaced in-place.  This bounds cache growth to one entry per unique
@@ -3992,12 +4209,14 @@ def _client_cache_key(
     api_key: Optional[str] = None,
     api_mode: Optional[str] = None,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
 ) -> tuple:
     runtime = _normalize_main_runtime(main_runtime)
-    runtime_key = tuple(runtime.get(field, "") for field in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
-    pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
-    return (provider, async_mode, base_url or "", api_key or "", api_mode or "", runtime_key, is_vision, pool_hint)
+    runtime_key = tuple(runtime.get(field, "") for field in _MAIN_RUNTIME_FIELDS) if runtime else ()
+    env_key = _runtime_env_cache_key(env)
+    pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime, env=env)
+    return (provider, async_mode, base_url or "", api_key or "", api_mode or "", runtime_key, env_key, is_vision, pool_hint)
 
 
 def _store_cached_client(cache_key: tuple, client: Any, default_model: Optional[str], *, bound_loop: Any = None) -> None:
@@ -4023,9 +4242,12 @@ def _refresh_nous_auxiliary_client(
     api_key: Optional[str] = None,
     api_mode: Optional[str] = None,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Refresh Nous runtime creds, rebuild the client, and replace the cache entry."""
+    if env is not None and _read_nous_auth(env=env) is None:
+        return None, model
     runtime = _resolve_nous_runtime_api(force_refresh=True)
     if runtime is None:
         return None, model
@@ -4052,6 +4274,7 @@ def _refresh_nous_auxiliary_client(
         api_key=api_key,
         api_mode=api_mode,
         main_runtime=main_runtime,
+        env=env,
         is_vision=is_vision,
     )
     _store_cached_client(cache_key, client, final_model, bound_loop=current_loop)
@@ -4189,6 +4412,7 @@ def _get_cached_client(
     api_key: str = None,
     api_mode: str = None,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Get or create a cached client for the given provider.
@@ -4205,6 +4429,7 @@ def _get_cached_client(
     preventing the fd-exhaustion that previously occurred in long-running
     gateways where recycled worker threads created unbounded entries (#10200).
     """
+    env = _effective_runtime_env(env)
     # Resolve the current event loop for async clients so we can validate
     # cached entries.  Loop identity is NOT in the cache key — instead we
     # check at hit time whether the cached loop is still current and open.
@@ -4226,6 +4451,7 @@ def _get_cached_client(
         api_key=api_key,
         api_mode=api_mode,
         main_runtime=main_runtime,
+        env=env,
         is_vision=is_vision,
     )
     with _client_cache_lock:
@@ -4258,6 +4484,7 @@ def _get_cached_client(
         explicit_api_key=api_key,
         api_mode=api_mode,
         main_runtime=runtime,
+        env=env,
         is_vision=is_vision,
     )
     if client is not None:
@@ -4574,6 +4801,7 @@ def call_llm(
     base_url: str = None,
     api_key: str = None,
     main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
     messages: list,
     temperature: float = None,
     max_tokens: int = None,
@@ -4605,6 +4833,7 @@ def call_llm(
     Raises:
         RuntimeError: If no provider is configured.
     """
+    env = _effective_runtime_env(env)
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
     effective_extra_body = _get_task_extra_body(task)
@@ -4617,6 +4846,7 @@ def call_llm(
             base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key,
             async_mode=False,
+            env=env,
         )
         if client is None and resolved_provider != "auto" and not resolved_base_url:
             logger.warning(
@@ -4627,6 +4857,7 @@ def call_llm(
                 provider="auto",
                 model=resolved_model,
                 async_mode=False,
+                env=env,
             )
         if client is None:
             raise RuntimeError(
@@ -4642,6 +4873,7 @@ def call_llm(
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
             main_runtime=main_runtime,
+            env=env,
         )
         if client is None:
             # When the user explicitly chose a non-OpenRouter provider but no
@@ -4662,7 +4894,7 @@ def call_llm(
             if not resolved_base_url:
                 logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
                             task or "call", resolved_provider)
-                client, final_model = _get_cached_client("auto", main_runtime=main_runtime)
+                client, final_model = _get_cached_client("auto", main_runtime=main_runtime, env=env)
         if client is None:
             raise RuntimeError(
                 f"No LLM provider configured for task={task} provider={resolved_provider}. "
@@ -4766,6 +4998,7 @@ def call_llm(
                 api_key=resolved_api_key,
                 api_mode=resolved_api_mode,
                 main_runtime=main_runtime,
+                env=env,
                 is_vision=(task == "vision"),
             )
             if refreshed_client is not None:
@@ -4780,7 +5013,7 @@ def call_llm(
         if (_is_auth_error(first_err)
                 and resolved_provider not in {"auto", "", None}
                 and not client_is_nous):
-            if _refresh_provider_credentials(resolved_provider):
+            if _refresh_provider_credentials(resolved_provider, env=env):
                 logger.info(
                     "Auxiliary %s: refreshed %s credentials after auth error, retrying",
                     task or "call", resolved_provider,
@@ -4793,6 +5026,7 @@ def call_llm(
                     resolved_api_key=resolved_api_key,
                     resolved_api_mode=resolved_api_mode,
                     main_runtime=main_runtime,
+                    env=env,
                     final_model=final_model,
                     messages=messages,
                     temperature=temperature,
@@ -4814,7 +5048,7 @@ def call_llm(
                     if not (_is_auth_error(retry_err) or _is_payment_error(retry_err) or _is_rate_limit_error(retry_err)):
                         raise
                     recovery_err = retry_err
-            if _recover_provider_pool(pool_provider, recovery_err):
+            if _recover_provider_pool(pool_provider, recovery_err, env=env):
                 logger.info(
                     "Auxiliary %s: recovered %s via credential-pool rotation after %s",
                     task or "call", pool_provider, type(recovery_err).__name__,
@@ -4827,6 +5061,7 @@ def call_llm(
                     resolved_api_key=resolved_api_key,
                     resolved_api_mode=resolved_api_mode,
                     main_runtime=main_runtime,
+                    env=env,
                     final_model=final_model,
                     messages=messages,
                     temperature=temperature,
@@ -4894,13 +5129,13 @@ def call_llm(
             fb_client, fb_model, fb_label = (None, None, "")
             if is_auto:
                 fb_client, fb_model, fb_label = _try_payment_fallback(
-                    resolved_provider, task, reason=reason)
+                    resolved_provider, task, reason=reason, env=env)
             else:
                 fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-                    task, resolved_provider or "auto", reason=reason)
+                    task, resolved_provider or "auto", reason=reason, env=env)
                 if fb_client is None:
                     fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-                        resolved_provider, task, reason=reason)
+                        resolved_provider, task, reason=reason, env=env)
 
             if fb_client is not None:
                 fb_kwargs = _build_call_kwargs(
@@ -4996,6 +5231,8 @@ async def async_call_llm(
     model: str = None,
     base_url: str = None,
     api_key: str = None,
+    main_runtime: Optional[Dict[str, Any]] = None,
+    env: Optional[Dict[str, Any]] = None,
     messages: list,
     temperature: float = None,
     max_tokens: int = None,
@@ -5007,6 +5244,7 @@ async def async_call_llm(
 
     Same as call_llm() but async. See call_llm() for full documentation.
     """
+    env = _effective_runtime_env(env)
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
     effective_extra_body = _get_task_extra_body(task)
@@ -5019,6 +5257,7 @@ async def async_call_llm(
             base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key,
             async_mode=True,
+            env=env,
         )
         if client is None and resolved_provider != "auto" and not resolved_base_url:
             logger.warning(
@@ -5029,6 +5268,7 @@ async def async_call_llm(
                 provider="auto",
                 model=resolved_model,
                 async_mode=True,
+                env=env,
             )
         if client is None:
             raise RuntimeError(
@@ -5044,6 +5284,8 @@ async def async_call_llm(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
+            main_runtime=main_runtime,
+            env=env,
         )
         if client is None:
             _explicit = (resolved_provider or "").strip().lower()
@@ -5056,7 +5298,8 @@ async def async_call_llm(
             if not resolved_base_url:
                 logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
                             task or "call", resolved_provider)
-                client, final_model = _get_cached_client("auto", async_mode=True)
+                client, final_model = _get_cached_client(
+                    "auto", async_mode=True, main_runtime=main_runtime, env=env)
         if client is None:
             raise RuntimeError(
                 f"No LLM provider configured for task={task} provider={resolved_provider}. "
@@ -5146,6 +5389,8 @@ async def async_call_llm(
                 base_url=resolved_base_url,
                 api_key=resolved_api_key,
                 api_mode=resolved_api_mode,
+                main_runtime=main_runtime,
+                env=env,
                 is_vision=(task == "vision"),
             )
             if refreshed_client is not None:
@@ -5160,7 +5405,7 @@ async def async_call_llm(
         if (_is_auth_error(first_err)
                 and resolved_provider not in {"auto", "", None}
                 and not client_is_nous):
-            if _refresh_provider_credentials(resolved_provider):
+            if _refresh_provider_credentials(resolved_provider, env=env):
                 logger.info(
                     "Auxiliary %s (async): refreshed %s credentials after auth error, retrying",
                     task or "call", resolved_provider,
@@ -5172,6 +5417,8 @@ async def async_call_llm(
                     resolved_base_url=resolved_base_url,
                     resolved_api_key=resolved_api_key,
                     resolved_api_mode=resolved_api_mode,
+                    main_runtime=main_runtime,
+                    env=env,
                     final_model=final_model,
                     messages=messages,
                     temperature=temperature,
@@ -5193,7 +5440,7 @@ async def async_call_llm(
                     if not (_is_auth_error(retry_err) or _is_payment_error(retry_err) or _is_rate_limit_error(retry_err)):
                         raise
                     recovery_err = retry_err
-            if _recover_provider_pool(pool_provider, recovery_err):
+            if _recover_provider_pool(pool_provider, recovery_err, env=env):
                 logger.info(
                     "Auxiliary %s (async): recovered %s via credential-pool rotation after %s",
                     task or "call", pool_provider, type(recovery_err).__name__,
@@ -5205,6 +5452,8 @@ async def async_call_llm(
                     resolved_base_url=resolved_base_url,
                     resolved_api_key=resolved_api_key,
                     resolved_api_mode=resolved_api_mode,
+                    main_runtime=main_runtime,
+                    env=env,
                     final_model=final_model,
                     messages=messages,
                     temperature=temperature,
@@ -5246,13 +5495,13 @@ async def async_call_llm(
             fb_client, fb_model, fb_label = (None, None, "")
             if is_auto:
                 fb_client, fb_model, fb_label = _try_payment_fallback(
-                    resolved_provider, task, reason=reason)
+                    resolved_provider, task, reason=reason, env=env)
             else:
                 fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-                    task, resolved_provider or "auto", reason=reason)
+                    task, resolved_provider or "auto", reason=reason, env=env)
                 if fb_client is None:
                     fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-                        resolved_provider, task, reason=reason)
+                        resolved_provider, task, reason=reason, env=env)
 
             if fb_client is not None:
                 fb_kwargs = _build_call_kwargs(
