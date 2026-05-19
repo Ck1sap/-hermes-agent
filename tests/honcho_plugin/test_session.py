@@ -415,6 +415,66 @@ class TestConcludeToolDispatch:
             peer="ai",
         )
 
+    def test_honcho_conclude_blocks_unsafe_durable_task_state(self):
+        import json
+
+        provider = HonchoMemoryProvider()
+        provider._session_initialized = True
+        provider._session_key = "telegram:123"
+        provider._manager = MagicMock()
+
+        result = provider.handle_tool_call(
+            "honcho_conclude",
+            {"conclusion": "Max is currently working on PR #123 and awaiting CI."},
+        )
+
+        parsed = json.loads(result)
+        assert "Refusing to save unsafe durable Honcho conclusion" in parsed["error"]
+        assert "transient task state" in parsed["error"]
+        provider._manager.create_conclusion.assert_not_called()
+
+    def test_honcho_conclude_blocks_auth_artifacts(self):
+        import json
+
+        provider = HonchoMemoryProvider()
+        provider._session_initialized = True
+        provider._session_key = "telegram:123"
+        provider._manager = MagicMock()
+
+        result = provider.handle_tool_call(
+            "honcho_conclude",
+            {"conclusion": "Use github.com/login/device with code ABCD-1234."},
+        )
+
+        parsed = json.loads(result)
+        assert "device-auth flow URL" in parsed["error"]
+        provider._manager.create_conclusion.assert_not_called()
+
+    def test_builtin_memory_mirror_blocks_unsafe_conclusions(self):
+        provider = HonchoMemoryProvider()
+        provider._session_key = "telegram:123"
+        provider._manager = MagicMock()
+
+        provider.on_memory_write(
+            "add",
+            "user",
+            "Dave is blocked on workflow run 123456 and next task is PR #99.",
+        )
+
+        provider._manager.create_conclusion.assert_not_called()
+
+    def test_builtin_memory_mirror_allows_durable_preferences(self):
+        provider = HonchoMemoryProvider()
+        provider._session_key = "telegram:123"
+        provider._manager = MagicMock()
+
+        provider.on_memory_write("add", "user", "Dave prefers concise Bangkok-time status reports.")
+
+        provider._manager.create_conclusion.assert_called_once_with(
+            "telegram:123",
+            "Dave prefers concise Bangkok-time status reports.",
+        )
+
     def test_honcho_profile_can_target_explicit_peer_id(self):
         provider = HonchoMemoryProvider()
         provider._session_initialized = True
