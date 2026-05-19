@@ -2456,6 +2456,28 @@ def test_dispatch_max_in_progress_none_is_unlimited(kanban_home, all_assignees_s
 
     assert len(spawns) == 4, f"expected 4 spawns (unlimited), got {len(spawns)}"
 
+
+def test_dispatch_review_respects_max_in_progress_when_ready_empty(
+    kanban_home, all_assignees_spawnable,
+):
+    """A running task at the cap must also block review-column spawns."""
+    spawns = []
+
+    def fake_spawn(task, workspace, board=None):
+        spawns.append(task.id)
+        return 42
+
+    with kb.connect() as conn:
+        running = kb.create_task(conn, title="already running", assignee="alice")
+        kb.claim_task(conn, running)
+        review = kb.create_task(conn, title="needs review", assignee="bob")
+        _set_task_status(conn, review, "review")
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_in_progress=1)
+
+        assert not res.spawned
+        assert not spawns
+        assert kb.get_task(conn, review).status == "review"
+
 # Review column dispatch
 # ---------------------------------------------------------------------------
 
