@@ -206,8 +206,10 @@ def _sanitize_subprocess_env(base_env: dict | None, extra_env: dict | None = Non
 
     _inject_context_hermes_home(sanitized)
 
-    # Per-profile HOME isolation for background processes (same as _make_run_env).
-    from hermes_constants import get_subprocess_home
+    # Per-profile HOME/HERMES_HOME isolation for background processes (same as _make_run_env).
+    from hermes_constants import get_hermes_home, get_subprocess_home
+    _active_hermes_home = str(get_hermes_home())
+    sanitized["HERMES_HOME"] = _active_hermes_home
     _profile_home = get_subprocess_home()
     if _profile_home:
         sanitized["HOME"] = _profile_home
@@ -308,10 +310,11 @@ def _make_run_env(env: dict) -> dict:
 
     _inject_context_hermes_home(run_env)
 
-    # Per-profile HOME isolation: redirect system tool configs (git, ssh, gh,
+    # Per-profile HOME/HERMES_HOME isolation: redirect system tool configs (git, ssh, gh,
     # npm …) into {HERMES_HOME}/home/ when that directory exists.  Only the
     # subprocess sees the override — the Python process keeps the real HOME.
-    from hermes_constants import get_subprocess_home
+    from hermes_constants import get_hermes_home, get_subprocess_home
+    run_env["HERMES_HOME"] = str(get_hermes_home())
     _profile_home = get_subprocess_home()
     if _profile_home:
         run_env["HOME"] = _profile_home
