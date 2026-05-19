@@ -34,7 +34,7 @@ incident.
 import ast
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -223,9 +223,17 @@ def _ensure_discord_mock() -> None:
     sys.modules["discord.ext.commands"] = commands_mod
 
 
+# The synadia_ai SDK mock lives in a sibling module so it travels with the
+# NATS test files into the §4 Stage-4 reference-clone copy step (which only
+# pulls files matching tests/gateway/test_nats_*.py + tests/gateway/_nats_sdk_mock.py
+# and does NOT touch conftest.py).
+from tests.gateway._nats_sdk_mock import _ensure_synadia_agents_mock
+
+
 # Run at collection time — before any test file's module-level imports.
 _ensure_telegram_mock()
 _ensure_discord_mock()
+_ensure_synadia_agents_mock()
 
 
 # ---------------------------------------------------------------------------
@@ -350,4 +358,3 @@ def pytest_configure(config):
             + "\n\n"
             + _GUARD_HINT
         )
-
