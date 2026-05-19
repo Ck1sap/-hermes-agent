@@ -2776,6 +2776,113 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         return True
 
 
+def rerun_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: Optional[str] = None,
+    new_assignee: Optional[str] = None,
+    append_body: Optional[str] = None,
+) -> bool:
+    """Reset a completed or blocked task back to ready for another attempt.
+
+    Clears claim state, run pointer, block reason, and resets the
+    consecutive-failure counter so the circuit breaker doesn't trip
+    on a retry.  If the task has undone parents the new status is
+    'todo' instead of 'ready'.
+
+    ``reason`` is recorded on the rerun event and as a comment.
+    ``new_assignee`` optionally reassigns the task.
+    ``append_body`` is appended as a new comment.
+    Returns ``True`` on success, ``False`` if the task is not in a
+    rerunnable state (running / ready / todo / triage / archived).
+    """
+    now = int(time.time())
+    with write_txn(conn):
+        task = get_task(conn, task_id)
+        if not task:
+            return False
+        if task.status in ("running", "ready", "todo", "triage", "archived"):
+            return False
+
+        # Determine new status respecting parent gates
+        parents = conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ?",
+            (task_id,),
+        ).fetchall()
+        new_status = "ready"
+        if parents:
+            parent_ids = [r["parent_id"] for r in parents]
+            rows = conn.execute(
+                "SELECT status, block_reason FROM tasks WHERE id IN ("
+                + ",".join("?" * len(parent_ids)) + ")",
+                parent_ids,
+            ).fetchall()
+            if any(
+                r["status"] not in ("done", "archived")
+                and not (
+                    r["status"] == "blocked"
+                    and (r["block_reason"] or "").startswith("review-required")
+                )
+                for r in rows
+            ):
+                new_status = "todo"
+
+        cur = conn.execute(
+            """UPDATE tasks
+               SET status = ?,
+                   claim_lock = NULL,
+                   claim_expires = NULL,
+                   worker_pid = NULL,
+                   block_reason = NULL,
+                   current_run_id = NULL,
+                   consecutive_failures = 0,
+                   started_at = NULL,
+                   completed_at = NULL
+               WHERE id = ?""",
+            (new_status, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+
+        if new_assignee is not None:
+            conn.execute(
+                "UPDATE tasks SET assignee = ? WHERE id = ?",
+                (_canonical_assignee(new_assignee), task_id),
+            )
+
+        ev_reason = reason or "manual rerun"
+        _append_event(
+            conn, task_id, "rerun",
+            {
+                "reason": ev_reason,
+                "new_status": new_status,
+                "new_assignee": new_assignee,
+            },
+        )
+
+        if reason:
+            conn.execute(
+                """INSERT INTO task_comments (task_id, author, body, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (task_id,
+                 new_assignee or task.assignee or "system",
+                 f"Rerun: {reason}",
+                 now),
+            )
+        if append_body:
+            conn.execute(
+                """INSERT INTO task_comments (task_id, author, body, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (task_id,
+                 new_assignee or task.assignee or "system",
+                 str(append_body),
+                 now),
+            )
+
+        return True
+
+
 def specify_triage_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4630,6 +4737,10 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
                     body_lines.append(f"_metadata_: `{_cap(meta_str)}`")
                 except Exception:
                     pass
+
+            if pt.workspace_path:
+                body_lines.append(f"_Workspace_: `{pt.workspace_path}`")
+
             lines.extend(body_lines)
             lines.append("")
 

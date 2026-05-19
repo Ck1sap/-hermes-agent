@@ -446,6 +446,16 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_unblock = sub.add_parser("unblock", help="Return one or more blocked tasks to ready")
     p_unblock.add_argument("task_ids", nargs="+")
 
+    p_rerun = sub.add_parser("rerun",
+                             help="Reset a completed/blocked task to ready for another attempt")
+    p_rerun.add_argument("task_id")
+    p_rerun.add_argument("--reason", default=None,
+                         help="Why the task is being rerun (recorded in event + comment)")
+    p_rerun.add_argument("--reassign", dest="new_assignee", default=None,
+                         help="Assign the task to a new profile on rerun")
+    p_rerun.add_argument("--append", dest="append_body", default=None,
+                         help="Append a note/body to the task")
+
     p_archive = sub.add_parser("archive", help="Archive one or more tasks")
     p_archive.add_argument("task_ids", nargs="+")
 
@@ -774,6 +784,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "edit":     _cmd_edit,
         "block":    _cmd_block,
         "unblock":  _cmd_unblock,
+        "rerun":    _cmd_rerun,
         "archive":  _cmd_archive,
         "tail":     _cmd_tail,
         "dispatch": _cmd_dispatch,
@@ -1712,6 +1723,28 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
             else:
                 print(f"Unblocked {tid}")
     return 0 if not failed else 1
+
+
+def _cmd_rerun(args: argparse.Namespace) -> int:
+    """``hermes kanban rerun <task_id> [--reason ...] [--reassign ...] [--append ...]``"""
+    with kb.connect() as conn:
+        ok = kb.rerun_task(
+            conn,
+            args.task_id,
+            reason=args.reason,
+            new_assignee=args.new_assignee,
+            append_body=args.append_body,
+        )
+        if ok:
+            tid = args.task_id
+            t = kb.get_task(conn, tid)
+            status = t.status if t else "?"
+            print(f"Rerun {tid} → {status}")
+            return 0
+        else:
+            print(f"cannot rerun {args.task_id} (not in a rerunnable state)",
+                  file=sys.stderr)
+            return 1
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
