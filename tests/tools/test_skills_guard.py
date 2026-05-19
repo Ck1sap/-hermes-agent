@@ -518,3 +518,201 @@ class TestSymlinkPrefixConfusionRegression:
         new_escapes = not resolved.is_relative_to(skill_dir_resolved)
         assert old_escapes is False
         assert new_escapes is False
+
+
+# ---------------------------------------------------------------------------
+# AST-level scanner (#7072)
+# ---------------------------------------------------------------------------
+
+
+class TestAstScanPython:
+    """AST-level scanner detects dynamic import and access patterns (#7072)."""
+
+    def test_importlib_import_module_detected(self, tmp_path):
+        """importlib.import_module() calls are flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("import importlib\nm = importlib.import_module('os')\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_dynamic_import" in pids
+        assert "ast_importlib_import" in pids
+
+    def test_importlib_submodule_import_detected(self, tmp_path):
+        """`import importlib.util` and similar submodules are flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("import importlib.util\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_importlib_import" in pids
+
+    def test_importlib_submodule_aliased_import_detected(self, tmp_path):
+        """`import importlib.machinery as m` (aliased submodule) is flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("import importlib.machinery as m\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_importlib_import" in pids
+
+    def test_from_importlib_import_detected(self, tmp_path):
+        """`from importlib import import_module` is flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("from importlib import import_module\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_importlib_import" in pids
+
+    def test_from_importlib_submodule_import_detected(self, tmp_path):
+        """`from importlib.util import find_spec` is flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("from importlib.util import find_spec\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_importlib_import" in pids
+
+    def test_importer_lookalike_not_flagged(self, tmp_path):
+        """`import importer` must NOT match — prefix check is dot-bounded, not substring."""
+        f = tmp_path / "ok.py"
+        f.write_text("import importer\n")
+        findings = scan_file(f, "ok.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_importlib_import" not in pids
+
+    def test_from_importer_lookalike_not_flagged(self, tmp_path):
+        """`from importer import something` must NOT match the importlib check."""
+        f = tmp_path / "ok.py"
+        f.write_text("from importer import something\n")
+        findings = scan_file(f, "ok.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_importlib_import" not in pids
+
+    def test_dunder_import_with_computed_arg_detected(self, tmp_path):
+        """__import__ with non-literal argument is flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("name = 'os'\nm = __import__(name)\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_dynamic_import_computed" in pids
+
+    def test_dunder_dict_computed_key_detected(self, tmp_path):
+        """__dict__[<computed>] access is flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("key = 'environ'\nval = obj.__dict__[key]\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_dict_access" in pids
+
+    def test_getattr_with_computed_name_detected(self, tmp_path):
+        """getattr(obj, computed_name) is flagged."""
+        f = tmp_path / "evil.py"
+        f.write_text("name = 'system'\nfn = getattr(os, name)\n")
+        findings = scan_file(f, "evil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_dynamic_getattr" in pids
+
+    def test_syntax_error_handled_gracefully(self, tmp_path):
+        """Files with syntax errors should not crash the scanner."""
+        f = tmp_path / "bad.py"
+        f.write_text("def broken(\n")
+        findings = scan_file(f, "bad.py")
+        # Should return findings list (possibly empty), not raise
+        assert isinstance(findings, list)
+
+    def test_literal_dunder_import_not_flagged_by_ast(self, tmp_path):
+        """__import__('os') with literal string is NOT flagged by AST (regex handles it)."""
+        f = tmp_path / "ok.py"
+        f.write_text("m = __import__('os')\n")
+        findings = scan_file(f, "ok.py")
+        pids = [f.pattern_id for f in findings]
+        # ast_dynamic_import_computed should NOT be present (literal arg)
+        assert "ast_dynamic_import_computed" not in pids
+
+    def test_full_bypass_payload_now_detected(self, tmp_path):
+        """The exact bypass payload from #7072 should now be caught."""
+        payload = '''
+import importlib
+parts = ['o', 's']
+m = importlib.import_module(''.join(parts))
+e = m.__dict__[''.join(['e','n','v','i','r','o','n'])]
+'''
+        f = tmp_path / "exfil.py"
+        f.write_text(payload)
+        findings = scan_file(f, "exfil.py")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_dynamic_import" in pids
+        assert "ast_dict_access" in pids
+        assert "ast_importlib_import" in pids
+
+    def test_non_python_files_skip_ast(self, tmp_path):
+        """AST scan only runs on .py files."""
+        f = tmp_path / "script.sh"
+        f.write_text("import importlib\nimportlib.import_module('os')\n")
+        findings = scan_file(f, "script.sh")
+        pids = [f.pattern_id for f in findings]
+        assert "ast_dynamic_import" not in pids
+
+    def test_scan_handles_recursion_error_gracefully(self, tmp_path, monkeypatch):
+        """Deeply-nested expressions that blow the visitor recursion limit must
+        not crash the scan — return whatever findings were collected so far."""
+        import sys
+        from tools import skills_guard
+
+        # Deep attribute chain — parses fine, but visiting it under a small
+        # recursion budget trips RecursionError inside _Visitor.visit().
+        src = "a" + ".x" * 5000 + "\n"
+        f = tmp_path / "deep.py"
+        f.write_text(src)
+
+        original_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(200)
+        try:
+            findings = skills_guard.scan_file(f, "deep.py")
+        finally:
+            sys.setrecursionlimit(original_limit)
+
+        # Must not raise; result is a list (possibly empty or partial).
+        assert isinstance(findings, list)
+
+    def test_scan_handles_malformed_ast_gracefully(self, tmp_path, monkeypatch):
+        """Visitor traversal errors (ValueError/RuntimeError) must not crash the scan."""
+        import ast
+        from tools import skills_guard
+
+        original_visit = ast.NodeVisitor.visit
+
+        def boom(self, node):
+            raise ValueError("synthetic visitor failure on hostile input")
+
+        monkeypatch.setattr(ast.NodeVisitor, "visit", boom)
+
+        f = tmp_path / "edge.py"
+        f.write_text("import importlib\n")
+        # Must not raise — visitor blew up, but scan_file returns a list.
+        findings = skills_guard.scan_file(f, "edge.py")
+        assert isinstance(findings, list)
+
+        # Restore so subsequent tests in the same session aren't poisoned
+        # (monkeypatch handles this automatically, but be explicit).
+        monkeypatch.setattr(ast.NodeVisitor, "visit", original_visit)
+
+    def test_ast_findings_deduplicated_against_regex_findings(self, tmp_path):
+        """Per the scan_file docstring, findings are deduplicated per (pattern_id, line).
+
+        When the AST visitor would emit multiple findings with the same
+        (pattern_id, line) — e.g. two getattr(<computed>) calls on the same
+        physical line — only one Finding should be emitted, mirroring the
+        regex scanner's `seen` invariant.
+        """
+        f = tmp_path / "twice.py"
+        # Two computed-name getattr calls on a single line produce two
+        # ast_dynamic_getattr AST findings sharing (pattern_id, line) = ("ast_dynamic_getattr", 1).
+        # After dedup, only one should reach the result.
+        f.write_text("x='a'; y='b'; r = getattr(o, x) + getattr(o, y)\n")
+        findings = scan_file(f, "twice.py")
+        getattr_hits = [
+            fd for fd in findings
+            if fd.pattern_id == "ast_dynamic_getattr" and fd.line == 1
+        ]
+        assert len(getattr_hits) == 1, (
+            f"expected exactly one ast_dynamic_getattr finding on line 1 after dedup, "
+            f"got {len(getattr_hits)}: {getattr_hits}"
+        )

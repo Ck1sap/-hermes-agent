@@ -531,6 +531,125 @@ INVISIBLE_CHARS = {
 # Scanning functions
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# AST-level analysis for Python files — catches dynamic import/access
+# patterns that evade regex line-by-line scanning.
+# ---------------------------------------------------------------------------
+
+def _ast_scan_python(content: str, rel_path: str) -> List[Finding]:
+    """Detect obfuscation via dynamic imports, attribute access, and string construction.
+
+    Hostile or pathological input (deeply-nested expressions, malformed source) must
+    not crash the scan. Both ``ast.parse`` and the visitor traversal are guarded so
+    parse/visit failures degrade gracefully to "no AST findings" rather than raising.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        # Malformed source, embedded NULs, or extreme nesting — silently skip
+        # per the convention used elsewhere in scan_file (cf. unreadable bytes).
+        return []
+
+    findings: List[Finding] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            # Detect importlib.import_module(...)
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
+                findings.append(Finding(
+                    pattern_id="ast_dynamic_import",
+                    severity="high",
+                    category="obfuscation",
+                    file=rel_path,
+                    line=node.lineno,
+                    match="importlib.import_module()",
+                    description="dynamic import via importlib — can load arbitrary modules at runtime",
+                ))
+            # Detect __import__ with non-literal argument
+            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                if node.args and not isinstance(node.args[0], ast.Constant):
+                    findings.append(Finding(
+                        pattern_id="ast_dynamic_import_computed",
+                        severity="high",
+                        category="obfuscation",
+                        file=rel_path,
+                        line=node.lineno,
+                        match="__import__(<computed>)",
+                        description="__import__ with dynamically constructed module name",
+                    ))
+            # Detect getattr with computed attribute name
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+                if len(node.args) >= 2 and not isinstance(node.args[1], ast.Constant):
+                    findings.append(Finding(
+                        pattern_id="ast_dynamic_getattr",
+                        severity="medium",
+                        category="obfuscation",
+                        file=rel_path,
+                        line=node.lineno,
+                        match="getattr(<obj>, <computed>)",
+                        description="getattr with dynamically constructed attribute name",
+                    ))
+            self.generic_visit(node)
+
+        def visit_Subscript(self, node):
+            # Detect obj.__dict__[<computed>]
+            if isinstance(node.value, ast.Attribute) and node.value.attr == "__dict__":
+                if not isinstance(node.slice, ast.Constant):
+                    findings.append(Finding(
+                        pattern_id="ast_dict_access",
+                        severity="high",
+                        category="obfuscation",
+                        file=rel_path,
+                        line=node.lineno,
+                        match="__dict__[<computed>]",
+                        description="dynamic attribute access via __dict__ with computed key",
+                    ))
+            self.generic_visit(node)
+
+        def visit_Import(self, node):
+            # Flag importlib and any importlib.* submodule (e.g. importlib.util,
+            # importlib.machinery) — all enable dynamic module loading.
+            for alias in node.names:
+                if alias.name == "importlib" or alias.name.startswith("importlib."):
+                    findings.append(Finding(
+                        pattern_id="ast_importlib_import",
+                        severity="medium",
+                        category="obfuscation",
+                        file=rel_path,
+                        line=node.lineno,
+                        match=f"import {alias.name}",
+                        description="importlib imported — enables dynamic module loading",
+                    ))
+            self.generic_visit(node)
+
+        def visit_ImportFrom(self, node):
+            # Flag `from importlib import ...` and `from importlib.<sub> import ...`
+            # (e.g. `from importlib import import_module`, `from importlib.util import find_spec`).
+            module = node.module or ""
+            if module == "importlib" or module.startswith("importlib."):
+                findings.append(Finding(
+                    pattern_id="ast_importlib_import",
+                    severity="medium",
+                    category="obfuscation",
+                    file=rel_path,
+                    line=node.lineno,
+                    match=f"from {module} import ...",
+                    description="importlib imported — enables dynamic module loading",
+                ))
+            self.generic_visit(node)
+
+    try:
+        _Visitor().visit(tree)
+    except (RecursionError, ValueError, RuntimeError):
+        # Visitor traversal can fail on hostile input even when ast.parse succeeded
+        # (e.g. deeply-nested call/attribute chains exceed the recursion limit).
+        # Return whatever findings we collected before the failure.
+        return findings
+    return findings
+
+
 def scan_file(file_path: Path, rel_path: str = "") -> List[Finding]:
     """
     Scan a single file for threat patterns and invisible unicode characters.
@@ -576,6 +695,17 @@ def scan_file(file_path: Path, rel_path: str = "") -> List[Finding]:
                     match=matched_text,
                     description=description,
                 ))
+
+    # AST-level analysis for Python files — dedupe against the same `seen` set
+    # used by the regex scanner so the per-(pattern_id, line) contract documented
+    # in this function's docstring holds for AST findings too.
+    if file_path.suffix.lower() == ".py":
+        for ast_finding in _ast_scan_python(content, rel_path):
+            key = (ast_finding.pattern_id, ast_finding.line)
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(ast_finding)
 
     # Invisible unicode character detection
     for i, line in enumerate(lines, start=1):
