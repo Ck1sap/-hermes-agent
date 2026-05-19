@@ -25,6 +25,7 @@ except ModuleNotFoundError:
     pass
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import inspect
 import json
@@ -413,6 +414,15 @@ _ASSISTANT_REPLAY_FIELDS: tuple[str, ...] = (
     "finish_reason",
 )
 
+_VOICE_REPLAY_METADATA_FIELDS: frozenset[str] = frozenset(
+    {
+        "voice_turn_id",
+        "voice_interrupted",
+        "voice_planned_content",
+        "voice_spoken_content",
+    }
+)
+
 
 def _build_replay_entry(role: str, content: Any, msg: Dict[str, Any]) -> Dict[str, Any]:
     """Build a replay entry for a non-tool-calling message, preserving the
@@ -550,6 +560,15 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 # Resolve Hermes home directory (respects HERMES_HOME override)
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write, atomic_yaml_write, base_url_host_matches, is_truthy_value
+from gateway.voice_stream import (
+    partial_llm_streaming_enabled as _voice_server_partial_llm_streaming_enabled,
+    turn_ids_from_result as _voice_turn_ids_from_result,
+    visible_text as _voice_visible_text,
+    assistant_message_matches_voice_final as _assistant_message_matches_voice_final,
+    stamp_voice_turn_id_on_final_assistant as _stamp_voice_turn_id_on_final_assistant,
+    cleanup_assistant_stream as _cleanup_voice_assistant_stream,
+    scrub_voice_turn_id_from_result as _scrub_voice_turn_id_from_result,
+)
 _hermes_home = get_hermes_home()
 
 # Load environment variables from ~/.hermes/.env first.
@@ -809,6 +828,7 @@ from gateway.session import (
     build_session_context_prompt,
     build_session_key,
     is_shared_multi_user_session,
+    session_grouping_for_source,
 )
 from gateway.delivery import DeliveryRouter
 from gateway.platforms.base import (
@@ -1389,11 +1409,21 @@ def _preserve_queued_followup_history_offset(
     followup_offset = followup_result.get("history_offset")
     if not isinstance(current_offset, int):
         return followup_result
+    voice_turn_ids = _voice_turn_ids_from_result(current_result)
+    for turn_id in _voice_turn_ids_from_result(followup_result):
+        if turn_id not in voice_turn_ids:
+            voice_turn_ids.append(turn_id)
     if isinstance(followup_offset, int) and followup_offset <= current_offset:
+        if voice_turn_ids:
+            merged = dict(followup_result)
+            merged["voice_turn_ids"] = voice_turn_ids
+            return merged
         return followup_result
 
     merged = dict(followup_result)
     merged["history_offset"] = current_offset
+    if voice_turn_ids:
+        merged["voice_turn_ids"] = voice_turn_ids
     return merged
 
 
@@ -1920,10 +1950,14 @@ class GatewayRunner:
             except Exception:
                 pass
         config = getattr(self, "config", None)
+        group_sessions_per_user, thread_sessions_per_user = session_grouping_for_source(
+            config,
+            source,
+        )
         return build_session_key(
             source,
-            group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
-            thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
+            group_sessions_per_user=group_sessions_per_user,
+            thread_sessions_per_user=thread_sessions_per_user,
         )
 
     def _telegram_topic_mode_enabled(self, source: SessionSource) -> bool:
@@ -2931,6 +2965,10 @@ class GatewayRunner:
             except Exception:
                 pass  # don't let interrupt failure block the ack
 
+        if event.source.platform == Platform.VOICE_SERVER:
+            logger.debug("Busy ack suppressed for voice_server session %s", session_key)
+            return True
+
         # Check if busy ack is disabled — skip sending but still process the input.
         # Placed before debounce so we don't stamp a "last ack" timestamp that was
         # never actually delivered.
@@ -3690,6 +3728,7 @@ class GatewayRunner:
             "BLUEBUBBLES_ALLOWED_USERS",
             "QQ_ALLOWED_USERS",
             "YUANBAO_ALLOWED_USERS",
+            "VOICE_SERVER_ALLOWED_USERS",
             "GATEWAY_ALLOWED_USERS",
         )
         _builtin_allow_all_vars = (
@@ -3705,6 +3744,7 @@ class GatewayRunner:
             "BLUEBUBBLES_ALLOW_ALL_USERS",
             "QQ_ALLOW_ALL_USERS",
             "YUANBAO_ALLOW_ALL_USERS",
+            "VOICE_SERVER_ALLOW_ALL_USERS",
         )
         # Also pick up plugin-registered platforms — each entry can declare
         # its own allowed_users_env / allow_all_env, so the warning stays
@@ -3848,6 +3888,7 @@ class GatewayRunner:
             adapter.set_message_handler(self._handle_message)
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
+            adapter.set_authorizer(self._is_user_authorized)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
             
             # Try to connect
@@ -4242,12 +4283,14 @@ class GatewayRunner:
         # entry. For thread destinations build_session_key keys without
         # user_id (thread_sessions_per_user defaults to False) — so the
         # next real user message in the thread shares this same session.
-        platform_cfg = self.config.platforms.get(platform)
-        extra = platform_cfg.extra if platform_cfg else {}
+        group_sessions_per_user, thread_sessions_per_user = session_grouping_for_source(
+            self.config,
+            dest_source,
+        )
         session_key = build_session_key(
             dest_source,
-            group_sessions_per_user=extra.get("group_sessions_per_user", True),
-            thread_sessions_per_user=extra.get("thread_sessions_per_user", False),
+            group_sessions_per_user=group_sessions_per_user,
+            thread_sessions_per_user=thread_sessions_per_user,
         )
 
         # Make sure there's an entry in the session_store for this key. If
@@ -5455,6 +5498,7 @@ class GatewayRunner:
                     adapter.set_message_handler(self._handle_message)
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
+                    adapter.set_authorizer(self._is_user_authorized)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
 
                     success = await self._connect_adapter_with_timeout(adapter, platform)
@@ -5879,6 +5923,7 @@ class GatewayRunner:
         Checks the platform_registry first (plugin adapters), then falls
         through to the built-in if/elif chain for core platforms.
         """
+        _explicit_extra_keys = set(config.extra) if hasattr(config, "extra") and isinstance(config.extra, dict) else set()
         if hasattr(config, "extra") and isinstance(config.extra, dict):
             config.extra.setdefault(
                 "group_sessions_per_user",
@@ -5945,7 +5990,18 @@ class GatewayRunner:
             adapter = DiscordAdapter(config)
             adapter.gateway_runner = self  # For cross-platform admin alerts on unauthorized slash
             return adapter
-        
+
+        elif platform == Platform.VOICE_SERVER:
+            from gateway.platforms.voice_server import VoiceServerAdapter, check_voice_server_requirements
+            if not check_voice_server_requirements():
+                logger.warning("Voice server: aiohttp not installed")
+                return None
+            if "group_sessions_per_user" not in _explicit_extra_keys:
+                config.extra["group_sessions_per_user"] = True
+            if "thread_sessions_per_user" not in _explicit_extra_keys:
+                config.extra["thread_sessions_per_user"] = True
+            return VoiceServerAdapter(config)
+
         elif platform == Platform.WHATSAPP:
             from gateway.platforms.whatsapp import WhatsAppAdapter, check_whatsapp_requirements
             if not check_whatsapp_requirements():
@@ -6156,6 +6212,7 @@ class GatewayRunner:
             Platform.BLUEBUBBLES: "BLUEBUBBLES_ALLOWED_USERS",
             Platform.QQBOT: "QQ_ALLOWED_USERS",
             Platform.YUANBAO: "YUANBAO_ALLOWED_USERS",
+            Platform.VOICE_SERVER: "VOICE_SERVER_ALLOWED_USERS",
         }
         platform_group_user_env_map = {
             Platform.TELEGRAM: "TELEGRAM_GROUP_ALLOWED_USERS",
@@ -6182,6 +6239,7 @@ class GatewayRunner:
             Platform.BLUEBUBBLES: "BLUEBUBBLES_ALLOW_ALL_USERS",
             Platform.QQBOT: "QQ_ALLOW_ALL_USERS",
             Platform.YUANBAO: "YUANBAO_ALLOW_ALL_USERS",
+            Platform.VOICE_SERVER: "VOICE_SERVER_ALLOW_ALL_USERS",
         }
         # Bots admitted by {PLATFORM}_ALLOW_BOTS bypass the human allowlist (#4466).
         platform_allow_bots_map = {
@@ -6416,6 +6474,16 @@ class GatewayRunner:
                 )
 
         await adapter.send(source.chat_id, content, metadata=metadata)
+
+    def _should_send_home_channel_notice(self, source, history) -> bool:
+        if history:
+            return False
+        if not source.platform:
+            return False
+        if source.platform in {Platform.LOCAL, Platform.WEBHOOK, Platform.VOICE_SERVER}:
+            return False
+        platform_name = source.platform.value
+        return not bool(os.getenv(_home_target_env_var(platform_name)))
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
@@ -7565,8 +7633,10 @@ class GatewayRunner:
         """
         history = history or []
         message_text = event.text or ""
-        _group_sessions_per_user = getattr(self.config, "group_sessions_per_user", True)
-        _thread_sessions_per_user = getattr(self.config, "thread_sessions_per_user", False)
+        _group_sessions_per_user, _thread_sessions_per_user = session_grouping_for_source(
+            self.config,
+            source,
+        )
         # Use the same helper every other call site uses so the write key here
         # matches the consume key at the run_conversation site — even if the
         # session store overrides build_session_key's default behavior.
@@ -8021,6 +8091,18 @@ class GatewayRunner:
             except Exception as e:
                 logger.warning("[Gateway] Failed to auto-load skill(s) %s: %s", _skill_names, e)
 
+        if source.platform == Platform.VOICE_SERVER:
+            voice_adapter = self.adapters.get(source.platform)
+            drain_pending_spoken = getattr(voice_adapter, "drain_pending_spoken", None)
+            if callable(drain_pending_spoken):
+                try:
+                    drain_pending_spoken(
+                        session_key=session_key,
+                        session_id=session_entry.session_id,
+                    )
+                except Exception as exc:
+                    logger.debug("voice pending spoken drain before history load failed: %s", exc)
+
         # Load conversation history from transcript
         history = self.session_store.load_transcript(session_entry.session_id)
         
@@ -8348,26 +8430,24 @@ class GatewayRunner:
         
         # One-time prompt if no home channel is set for this platform
         # Skip for webhooks - they deliver directly to configured targets (github_comment, etc.)
-        if not history and source.platform and source.platform != Platform.LOCAL and source.platform != Platform.WEBHOOK:
+        if self._should_send_home_channel_notice(source, history):
             platform_name = source.platform.value
-            env_key = _home_target_env_var(platform_name)
-            if not os.getenv(env_key):
-                # Slack dispatches all Hermes commands through a single
-                # parent slash command `/hermes`; bare `/sethome` is not
-                # registered and would fail with "app did not respond".
-                sethome_cmd = (
-                    "/hermes sethome"
-                    if source.platform == Platform.SLACK
-                    else "/sethome"
-                )
-                notice = (
-                    f"📬 No home channel is set for {platform_name.title()}. "
-                    f"A home channel is where Hermes delivers cron job results "
-                    f"and cross-platform messages.\n\n"
-                    f"Type {sethome_cmd} to make this chat your home channel, "
-                    f"or ignore to skip."
-                )
-                await self._deliver_platform_notice(source, notice)
+            # Slack dispatches all Hermes commands through a single parent
+            # slash command `/hermes`; bare `/sethome` is not registered and
+            # would fail with "app did not respond".
+            sethome_cmd = (
+                "/hermes sethome"
+                if source.platform == Platform.SLACK
+                else "/sethome"
+            )
+            notice = (
+                f"📬 No home channel is set for {platform_name.title()}. "
+                f"A home channel is where Hermes delivers cron job results "
+                f"and cross-platform messages.\n\n"
+                f"Type {sethome_cmd} to make this chat your home channel, "
+                f"or ignore to skip."
+            )
+            await self._deliver_platform_notice(source, notice)
         
         # -----------------------------------------------------------------
         # Voice channel awareness — inject current voice channel state
@@ -8511,6 +8591,15 @@ class GatewayRunner:
             # session_entry so transcript writes below go to the right session.
             if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
                 session_entry.session_id = agent_result["session_id"]
+            if (
+                source.platform == Platform.VOICE_SERVER
+                and agent_result.get("voice_turn_id")
+                and not agent_result.get("already_sent")
+            ):
+                voice_adapter = self.adapters.get(source.platform)
+                set_next_reply_turn_id = getattr(voice_adapter, "set_next_reply_turn_id", None)
+                if callable(set_next_reply_turn_id):
+                    set_next_reply_turn_id(session_key, str(agent_result["voice_turn_id"]))
 
             # Prepend reasoning/thinking if display is enabled (per-platform)
             try:
@@ -8708,6 +8797,15 @@ class GatewayRunner:
             else:
                 history_len = agent_result.get("history_offset", len(history))
                 new_messages = agent_messages[history_len:] if len(agent_messages) > history_len else []
+                voice_turn_id = str(agent_result.get("voice_turn_id") or "").strip()
+                voice_turn_ids = _voice_turn_ids_from_result(agent_result)
+                if voice_turn_id:
+                    visible_final = _voice_visible_text(response)
+                    _stamp_voice_turn_id_on_final_assistant(
+                        new_messages,
+                        visible_final=visible_final,
+                        voice_turn_id=voice_turn_id,
+                    )
 
                 # If no new messages found (edge case), fall back to simple user/assistant
                 if not new_messages:
@@ -8719,9 +8817,12 @@ class GatewayRunner:
                         _user_entry,
                     )
                     if response:
+                        assistant_entry = {"role": "assistant", "content": response, "timestamp": ts}
+                        if voice_turn_id:
+                            assistant_entry["voice_turn_id"] = voice_turn_id
                         self.session_store.append_to_transcript(
                             session_entry.session_id,
-                            {"role": "assistant", "content": response, "timestamp": ts}
+                            assistant_entry,
                         )
                 else:
                     # The agent already persisted these messages to SQLite via
@@ -8752,6 +8853,26 @@ class GatewayRunner:
                             session_entry.session_id, entry,
                             skip_db=agent_persisted,
                         )
+                if voice_turn_ids:
+                    voice_adapter = self.adapters.get(source.platform)
+                    drain_pending_spoken = getattr(voice_adapter, "drain_pending_spoken", None)
+                    release_pending_spoken_turn = getattr(voice_adapter, "release_pending_spoken_turn", None)
+                    for pending_voice_turn_id in voice_turn_ids:
+                        try:
+                            if callable(drain_pending_spoken):
+                                drain_pending_spoken(
+                                    turn_id=pending_voice_turn_id,
+                                    session_key=session_key,
+                                    session_id=session_entry.session_id,
+                                )
+                        except Exception as exc:
+                            logger.debug("voice pending spoken drain after persistence failed: %s", exc)
+                        finally:
+                            if callable(release_pending_spoken_turn):
+                                try:
+                                    release_pending_spoken_turn(pending_voice_turn_id)
+                                except Exception as exc:
+                                    logger.debug("voice pending spoken release after persistence failed: %s", exc)
             
             # Token counts and model are now persisted by the agent directly.
             # Keep only last_prompt_tokens here for context-window tracking and
@@ -11035,6 +11156,8 @@ class GatewayRunner:
         chat_id = event.source.chat_id
         voice_mode = self._voice_mode.get(self._voice_key(event.source.platform, chat_id), "off")
         is_voice_input = (event.message_type == MessageType.VOICE)
+        if already_sent and event.source.platform == Platform.VOICE_SERVER:
+            return False
 
         should = (
             (voice_mode == "all")
@@ -16167,6 +16290,274 @@ class GatewayRunner:
             _want_stream_deltas = _streaming_enabled
             _want_interim_messages = interim_assistant_messages_enabled
             _want_interim_consumer = _want_interim_messages
+            _voice_stream_adapter = self.adapters.get(source.platform)
+            _voice_stream_enabled = (
+                source.platform == Platform.VOICE_SERVER
+                and _voice_stream_adapter is not None
+                and _voice_server_partial_llm_streaming_enabled(user_config, _voice_stream_adapter)
+            )
+            _voice_stream_lock = asyncio.Lock() if _voice_stream_enabled else None
+            _voice_stream_state = {
+                "started": False,
+                "accepted": False,
+                "ended": False,
+                "closed": False,
+                "failed": False,
+                "aborted": False,
+                "parts": [],
+                "strip_leading_segment_break": False,
+                "turn_id": "",
+                "completed_parts": [],
+                "completed_turn_id": "",
+                "completed_segments": [],
+            }
+            _voice_stream_metadata = dict(_status_thread_metadata or {})
+            if _voice_stream_enabled:
+                _voice_stream_metadata.update(
+                    {
+                        "_hermes_session_key": session_key or "",
+                        "_hermes_session_id": session_id or "",
+                    }
+                )
+                if source.user_id:
+                    _voice_stream_metadata.setdefault("participant_id", source.user_id)
+
+                def _capture_voice_stream_turn_id() -> str:
+                    turn_id = str(
+                        _voice_stream_metadata.get("turn_id")
+                        or _voice_stream_metadata.get("_voice_server_turn_id")
+                        or _voice_stream_state.get("turn_id")
+                        or ""
+                    ).strip()
+                    if turn_id:
+                        _voice_stream_state["turn_id"] = turn_id
+                        _voice_stream_metadata.setdefault("turn_id", turn_id)
+                    return turn_id
+
+                def _reset_voice_stream_segment() -> None:
+                    _voice_stream_state["started"] = False
+                    _voice_stream_state["accepted"] = False
+                    _voice_stream_state["ended"] = False
+                    _voice_stream_state["closed"] = False
+                    _voice_stream_state["parts"] = []
+                    _voice_stream_state["aborted"] = False
+                    _voice_stream_state["strip_leading_segment_break"] = True
+                    _voice_stream_state["turn_id"] = ""
+                    _voice_stream_metadata.pop("turn_id", None)
+                    _voice_stream_metadata.pop("_voice_server_turn_id", None)
+
+                def _record_completed_voice_stream_segment() -> None:
+                    turn_id = _capture_voice_stream_turn_id()
+                    if turn_id and _voice_stream_state["accepted"]:
+                        parts = list(_voice_stream_state["parts"])
+                        _voice_stream_state["completed_turn_id"] = turn_id
+                        _voice_stream_state["completed_parts"] = parts
+                        segments = _voice_stream_state.setdefault("completed_segments", [])
+                        if not any(str(segment.get("turn_id") or "") == turn_id for segment in segments):
+                            segments.append({"turn_id": turn_id, "parts": parts})
+
+                async def _voice_stream_delta(text: str | None) -> None:
+                    if not _run_still_current():
+                        return
+                    if _voice_stream_lock is None or _voice_stream_adapter is None:
+                        return
+                    async with _voice_stream_lock:
+                        if text is None:
+                            if (
+                                _voice_stream_state["started"]
+                                and _voice_stream_state["accepted"]
+                                and not _voice_stream_state["closed"]
+                                and not _voice_stream_state["failed"]
+                            ):
+                                end_result = await _voice_stream_adapter.end_assistant_stream(
+                                    source.chat_id,
+                                    metadata=_voice_stream_metadata,
+                                )
+                                if (
+                                    _voice_stream_state["failed"]
+                                    or _voice_stream_state["closed"]
+                                    or not _run_still_current()
+                                ):
+                                    return
+                                if not getattr(end_result, "success", False):
+                                    _voice_stream_state["failed"] = True
+                                    logger.debug(
+                                        "Voice partial stream boundary end failed for session %s: %s",
+                                        session_key or "?",
+                                        getattr(end_result, "error", ""),
+                                    )
+                                    return
+                                _record_completed_voice_stream_segment()
+                            if not _voice_stream_state["failed"]:
+                                _reset_voice_stream_segment()
+                            return
+                        if not text or _voice_stream_state["closed"]:
+                            return
+                        if _voice_stream_state["strip_leading_segment_break"]:
+                            text = text.lstrip("\r\n")
+                            _voice_stream_state["strip_leading_segment_break"] = False
+                            if not text:
+                                return
+                        if _voice_stream_state["closed"] or _voice_stream_state["failed"]:
+                            return
+                        if not _voice_stream_state["started"]:
+                            start_result = await _voice_stream_adapter.start_assistant_stream(
+                                source.chat_id,
+                                metadata=_voice_stream_metadata,
+                            )
+                            if (
+                                _voice_stream_state["failed"]
+                                or _voice_stream_state["closed"]
+                                or not _run_still_current()
+                            ):
+                                return
+                            if not getattr(start_result, "success", False):
+                                _voice_stream_state["failed"] = True
+                                logger.debug(
+                                    "Voice partial stream start failed for session %s: %s",
+                                    session_key or "?",
+                                    getattr(start_result, "error", ""),
+                                )
+                                return
+                            _voice_stream_state["started"] = True
+                            _capture_voice_stream_turn_id()
+                        text_result = await _voice_stream_adapter.push_assistant_delta(
+                            source.chat_id,
+                            text,
+                            metadata=_voice_stream_metadata,
+                        )
+                        if (
+                            _voice_stream_state["failed"]
+                            or _voice_stream_state["closed"]
+                            or not _run_still_current()
+                        ):
+                            return
+                        if getattr(text_result, "success", False):
+                            _capture_voice_stream_turn_id()
+                            _voice_stream_state["accepted"] = True
+                            _voice_stream_state["parts"].append(text)
+                            return
+                        _voice_stream_state["failed"] = True
+                        if _voice_stream_state["started"]:
+                            await _voice_stream_abort()
+                            _cleanup_voice_assistant_stream(
+                                _voice_stream_adapter,
+                                _voice_stream_metadata,
+                            )
+                        logger.debug(
+                            "Voice partial stream text failed for session %s after accepted=%s: %s",
+                            session_key or "?",
+                            _voice_stream_state["accepted"],
+                            getattr(text_result, "error", ""),
+                        )
+
+                async def _voice_stream_finish() -> None:
+                    if _voice_stream_lock is None or _voice_stream_adapter is None:
+                        return
+                    async with _voice_stream_lock:
+                        if (
+                            not _voice_stream_state["started"]
+                            or not _voice_stream_state["accepted"]
+                            or _voice_stream_state["closed"]
+                            or _voice_stream_state["failed"]
+                        ):
+                            return
+                        end_result = await _voice_stream_adapter.end_assistant_stream(
+                            source.chat_id,
+                            metadata=_voice_stream_metadata,
+                        )
+                        if (
+                            _voice_stream_state["failed"]
+                            or _voice_stream_state["closed"]
+                            or not _run_still_current()
+                        ):
+                            return
+                        _voice_stream_state["closed"] = True
+                        if getattr(end_result, "success", False):
+                            _capture_voice_stream_turn_id()
+                            _voice_stream_state["ended"] = True
+                        else:
+                            _voice_stream_state["failed"] = True
+                            logger.debug(
+                                "Voice partial stream end failed for session %s: %s",
+                                session_key or "?",
+                                getattr(end_result, "error", ""),
+                            )
+
+                async def _voice_stream_abort() -> None:
+                    if _voice_stream_adapter is None:
+                        return
+                    abort = getattr(_voice_stream_adapter, "abort_assistant_stream", None)
+                    if not callable(abort):
+                        return
+                    abort_result = await abort(source.chat_id, metadata=_voice_stream_metadata)
+                    if getattr(abort_result, "success", False):
+                        _voice_stream_state["aborted"] = True
+                    else:
+                        logger.debug(
+                            "Voice partial stream abort failed for session %s: %s",
+                            session_key or "?",
+                            getattr(abort_result, "error", ""),
+                        )
+
+                def _abort_voice_stream_after_timeout(reason: str) -> None:
+                    if _voice_stream_adapter is None:
+                        return
+                    abort = getattr(_voice_stream_adapter, "abort_assistant_stream", None)
+                    if not callable(abort):
+                        return
+                    abort_future: concurrent.futures.Future | None = None
+                    try:
+                        abort_future = asyncio.run_coroutine_threadsafe(
+                            _voice_stream_abort(),
+                            _loop_for_step,
+                        )
+                        abort_future.result(timeout=1.0)
+                    except Exception as exc:
+                        if abort_future is not None:
+                            try:
+                                abort_future.cancel()
+                            except Exception:
+                                pass
+                        logger.debug("voice stream abort after %s failed: %s", reason, exc)
+
+                def _schedule_voice_delta(text: str | None) -> None:
+                    if not _run_still_current():
+                        return
+                    future: concurrent.futures.Future | None = None
+                    try:
+                        future = asyncio.run_coroutine_threadsafe(
+                            _voice_stream_delta(text),
+                            _loop_for_step,
+                        )
+                        future.result(timeout=5.0)
+                    except concurrent.futures.TimeoutError as _voice_err:
+                        future.cancel()
+                        _voice_stream_state["failed"] = True
+                        if _voice_stream_state["started"]:
+                            _abort_voice_stream_after_timeout("delta timeout")
+                            _cleanup_voice_assistant_stream(
+                                _voice_stream_adapter,
+                                _voice_stream_metadata,
+                            )
+                        logger.debug("voice stream delta scheduling timed out: %s", _voice_err)
+                    except Exception as _voice_err:
+                        if future is not None:
+                            try:
+                                future.cancel()
+                            except Exception:
+                                pass
+                        _voice_stream_state["failed"] = True
+                        if _voice_stream_state["started"]:
+                            _cleanup_voice_assistant_stream(
+                                _voice_stream_adapter,
+                                _voice_stream_metadata,
+                            )
+                        logger.debug("voice stream delta scheduling failed: %s", _voice_err)
+
+                _stream_delta_cb = _schedule_voice_delta
+                _want_stream_deltas = False
+                _want_interim_consumer = False
             if _want_stream_deltas or _want_interim_consumer:
                 try:
                     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
@@ -16319,9 +16710,24 @@ class GatewayRunner:
 
             # Per-message state — callbacks and reasoning config change every
             # turn and must not be baked into the cached agent constructor.
+            def _voice_assistant_message_metadata(_msg):
+                if not _voice_stream_enabled:
+                    return {}
+                if not _voice_stream_state["accepted"] or _voice_stream_state["failed"]:
+                    return {}
+                streamed_text = "".join(_voice_stream_state["parts"]).strip()
+                message_text = str((_msg or {}).get("content") or "").strip()
+                if not streamed_text or streamed_text != message_text:
+                    return {}
+                turn_id = _capture_voice_stream_turn_id()
+                return {"voice_turn_id": turn_id} if turn_id else {}
+
             agent.tool_progress_callback = progress_callback if tool_progress_enabled else None
             agent.step_callback = _step_callback_sync if _hooks_ref.loaded_hooks else None
             agent.stream_delta_callback = _stream_delta_cb
+            agent.assistant_message_metadata_callback = (
+                _voice_assistant_message_metadata if _voice_stream_enabled else None
+            )
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
             agent.status_callback = _status_callback_sync
             agent.reasoning_config = reasoning_config
@@ -16490,7 +16896,11 @@ class GatewayRunner:
                 is_tool_message = role == "tool"
                 
                 if has_tool_calls or has_tool_call_id or is_tool_message:
-                    clean_msg = {k: v for k, v in msg.items() if k != "timestamp"}
+                    clean_msg = {
+                        k: v
+                        for k, v in msg.items()
+                        if k != "timestamp" and k not in _VOICE_REPLAY_METADATA_FIELDS
+                    }
                     agent_history.append(clean_msg)
                 else:
                     # Simple text message - just need role and content
@@ -16707,6 +17117,8 @@ class GatewayRunner:
             _approval_session_key = session_key or ""
             _approval_session_token = set_current_session_key(_approval_session_key)
             register_gateway_notify(_approval_session_key, _approval_notify_sync)
+            result = None
+            _agent_run_completed = False
             try:
                 # If _prepare_inbound_message_text buffered image paths for native
                 # attachment, wrap the user turn as an OpenAI-style multimodal
@@ -16740,7 +17152,39 @@ class GatewayRunner:
                     _run_message = message
 
                 result = agent.run_conversation(_run_message, conversation_history=agent_history, task_id=session_id)
+                _agent_run_completed = True
             finally:
+                if _voice_stream_enabled:
+                    if not _agent_run_completed:
+                        if _voice_stream_state["started"]:
+                            _abort_voice_stream_after_timeout("agent error")
+                            _cleanup_voice_assistant_stream(
+                                _voice_stream_adapter,
+                                _voice_stream_metadata,
+                            )
+                        _voice_stream_state["failed"] = True
+                    else:
+                        _voice_finish_future: concurrent.futures.Future | None = None
+                        try:
+                            _voice_finish_future = asyncio.run_coroutine_threadsafe(
+                                _voice_stream_finish(),
+                                _loop_for_step,
+                            )
+                            _voice_finish_future.result(timeout=5.0)
+                        except Exception as _voice_finish_err:
+                            if _voice_finish_future is not None:
+                                try:
+                                    _voice_finish_future.cancel()
+                                except Exception:
+                                    pass
+                            if _voice_stream_state["started"]:
+                                _abort_voice_stream_after_timeout("finish timeout")
+                                _cleanup_voice_assistant_stream(
+                                    _voice_stream_adapter,
+                                    _voice_stream_metadata,
+                                )
+                            _voice_stream_state["failed"] = True
+                            logger.debug("Voice partial stream finish failed: %s", _voice_finish_err)
                 unregister_gateway_notify(_approval_session_key)
                 # Cancel any pending clarify entries so blocked agent
                 # threads don't hang past the end of the run (interrupt,
@@ -16756,7 +17200,6 @@ class GatewayRunner:
             # Signal the stream consumer that the agent is done
             if _stream_consumer is not None:
                 _stream_consumer.finish()
-            
             # Return final response, or a message if something went wrong
             final_response = result.get("final_response")
 
@@ -16773,7 +17216,57 @@ class GatewayRunner:
                 _context_length = getattr(_agent.context_compressor, "context_length", 0) or 0
             _resolved_model = getattr(_agent, "model", None) if _agent else None
 
+            def _apply_failed_voice_stream_result(visible_final: str) -> None:
+                if not _voice_stream_enabled or not _voice_stream_state["failed"]:
+                    return
+                _stale_voice_turn_id = _capture_voice_stream_turn_id()
+                _accepted_text = (
+                    "".join(_voice_stream_state["parts"]).strip()
+                    if _voice_stream_state["accepted"]
+                    else ""
+                )
+                if (
+                    _stale_voice_turn_id
+                    and _accepted_text
+                    and visible_final
+                    and _accepted_text == visible_final
+                    and not _voice_stream_state.get("aborted")
+                ):
+                    result["voice_turn_id"] = _stale_voice_turn_id
+                    result["voice_turn_ids"] = [_stale_voice_turn_id]
+                    _stamp_voice_turn_id_on_final_assistant(
+                        result.get("messages"),
+                        visible_final=visible_final,
+                        voice_turn_id=_stale_voice_turn_id,
+                    )
+                    result["response_previewed"] = True
+                    return
+                if _scrub_voice_turn_id_from_result(result, _stale_voice_turn_id):
+                    _agent_for_scrub = agent_holder[0]
+                    _session_id_for_scrub = (
+                        getattr(_agent_for_scrub, "session_id", session_id)
+                        if _agent_for_scrub
+                        else session_id
+                    )
+                    if self._session_db is not None and _session_id_for_scrub:
+                        try:
+                            self._session_db.replace_messages(
+                                _session_id_for_scrub,
+                                result.get("messages", []) if isinstance(result, dict) else [],
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Failed scrubbing stale voice turn id from SessionDB after stream failure: %s",
+                                exc,
+                            )
+                # Only the stale (failed) segment's turn id was scrubbed above;
+                # any earlier-completed segments must keep their voice_turn_ids
+                # so post-persistence spoken-turn drain / release logic still
+                # runs for them. Do NOT blanket-pop voice_turn_id(s) here.
+                result["response_previewed"] = False
+
             if not final_response:
+                _apply_failed_voice_stream_result("")
                 error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
                 return {
                     "final_response": error_msg,
@@ -16793,6 +17286,9 @@ class GatewayRunner:
                     "output_tokens": _output_toks,
                     "model": _resolved_model,
                     "context_length": _context_length,
+                    "voice_turn_id": result.get("voice_turn_id") if _voice_stream_enabled else None,
+                    "voice_turn_ids": _voice_turn_ids_from_result(result) if _voice_stream_enabled else [],
+                    "response_previewed": result.get("response_previewed", False) if _voice_stream_enabled else False,
                 }
             
             # Scan tool results for MEDIA:<path> tags that need to be delivered
@@ -16836,7 +17332,80 @@ class GatewayRunner:
                     if has_voice_directive:
                         unique_tags.insert(0, "[[audio_as_voice]]")
                     final_response = final_response + "\n" + "\n".join(unique_tags)
-            
+            if _voice_stream_enabled:
+                _visible_final = _voice_visible_text(final_response)
+                _voice_turn_id = ""
+                _voice_turn_ids: list[str] = []
+                _voice_text_delivered = False
+                _active_parts = (
+                    list(_voice_stream_state["parts"])
+                    if _voice_stream_state["accepted"]
+                    and (_voice_stream_state["ended"] or _voice_stream_state["failed"])
+                    and not _voice_stream_state.get("aborted")
+                    else []
+                )
+                _active_turn_id = _capture_voice_stream_turn_id() if _active_parts else ""
+                _segments: list[tuple[str, list[str]]] = []
+                for _segment in _voice_stream_state.get("completed_segments") or []:
+                    if isinstance(_segment, dict):
+                        _segment_turn_id = str(_segment.get("turn_id") or "").strip()
+                        _segment_parts = list(_segment.get("parts") or [])
+                        if _segment_turn_id and _segment_parts:
+                            _segments.append((_segment_turn_id, _segment_parts))
+                if not _segments and _voice_stream_state.get("completed_turn_id"):
+                    _segments.append(
+                        (
+                            str(_voice_stream_state.get("completed_turn_id") or "").strip(),
+                            list(_voice_stream_state.get("completed_parts") or []),
+                        )
+                    )
+                if _active_turn_id and _active_parts:
+                    _segments.append((_active_turn_id, _active_parts))
+                for _candidate_turn_id, _candidate_parts in _segments:
+                    if _candidate_turn_id and _candidate_turn_id not in _voice_turn_ids:
+                        _voice_turn_ids.append(_candidate_turn_id)
+                    _candidate_text = _voice_visible_text("".join(_candidate_parts))
+                    if _candidate_text and _candidate_text == _visible_final:
+                        _voice_turn_id = _candidate_turn_id
+                        _voice_text_delivered = bool(_candidate_turn_id)
+                    elif _candidate_text and _candidate_turn_id:
+                        for _msg in reversed(result.get("messages") or []):
+                            if _assistant_message_matches_voice_final(_msg, _candidate_text):
+                                _msg["voice_turn_id"] = _candidate_turn_id
+                                break
+                if _voice_turn_ids:
+                    result["voice_turn_ids"] = _voice_turn_ids
+                if _voice_text_delivered:
+                    if _voice_turn_id:
+                        result["voice_turn_id"] = _voice_turn_id
+                        _stamp_voice_turn_id_on_final_assistant(
+                            result.get("messages"),
+                            visible_final=_visible_final,
+                            voice_turn_id=_voice_turn_id,
+                        )
+                    result["response_previewed"] = True
+                elif _voice_stream_state["failed"]:
+                    _apply_failed_voice_stream_result(_visible_final)
+            if (
+                source.platform == Platform.VOICE_SERVER
+                and final_response
+                and not result.get("failed")
+                and not result.get("voice_turn_id")
+            ):
+                import uuid as _uuid
+                _voice_turn_id = f"voice_server-{_uuid.uuid4().hex}"
+                result["voice_turn_id"] = _voice_turn_id
+                _voice_turn_ids = _voice_turn_ids_from_result(result)
+                if _voice_turn_id not in _voice_turn_ids:
+                    _voice_turn_ids.append(_voice_turn_id)
+                result["voice_turn_ids"] = _voice_turn_ids
+                _visible_final = _voice_visible_text(final_response)
+                _stamp_voice_turn_id_on_final_assistant(
+                    result.get("messages"),
+                    visible_final=_visible_final,
+                    voice_turn_id=_voice_turn_id,
+                )
+
             # Sync session_id: the agent may have created a new session during
             # mid-run context compression (_compress_context splits sessions).
             # If so, update the session store entry so the NEXT message loads
@@ -16954,6 +17523,8 @@ class GatewayRunner:
                 "model": _resolved_model,
                 "context_length": _context_length,
                 "session_id": effective_session_id,
+                "voice_turn_id": result.get("voice_turn_id"),
+                "voice_turn_ids": _voice_turn_ids_from_result(result),
                 "response_previewed": result.get("response_previewed", False),
             }
         
@@ -17294,7 +17865,7 @@ class GatewayRunner:
                     self._evict_cached_agent(session_key)
 
             # Check if we were interrupted OR have a queued message (/queue).
-            result = result_holder[0]
+            result = response if isinstance(response, dict) else result_holder[0]
             adapter = self.adapters.get(source.platform)
             
             # Get pending message from adapter.
@@ -17406,6 +17977,14 @@ class GatewayRunner:
                                 pass
                         except Exception as e:
                             logger.debug("Stream consumer wait before queued message failed: %s", e)
+                    if source.platform == Platform.VOICE_SERVER:
+                        hold_pending_spoken_turn = getattr(adapter, "hold_pending_spoken_turn", None)
+                        if callable(hold_pending_spoken_turn):
+                            for _queued_turn_id in _voice_turn_ids_from_result(result):
+                                try:
+                                    hold_pending_spoken_turn(_queued_turn_id)
+                                except Exception as exc:
+                                    logger.debug("voice pending spoken hold before queued delivery failed: %s", exc)
                     _previewed = bool(result.get("response_previewed"))
                     _already_streamed = bool(
                         (_sc and getattr(_sc, "final_response_sent", False))
@@ -17419,10 +17998,20 @@ class GatewayRunner:
                                 "Queued follow-up for session %s: final stream delivery not confirmed; sending first response before continuing.",
                                 session_key or "?",
                             )
+                            _first_response_metadata = dict(_status_thread_metadata or {})
+                            if source.platform == Platform.VOICE_SERVER:
+                                _first_response_metadata["_hermes_session_key"] = session_key or ""
+                                _first_response_metadata["_hermes_session_id"] = (
+                                    result.get("session_id") or session_id or ""
+                                )
+                                if source.user_id:
+                                    _first_response_metadata["participant_id"] = source.user_id
+                                if result.get("voice_turn_id"):
+                                    _first_response_metadata["turn_id"] = str(result["voice_turn_id"])
                             await adapter.send(
                                 source.chat_id,
                                 first_response,
-                                metadata=_status_thread_metadata,
+                                metadata=_first_response_metadata or _status_thread_metadata,
                             )
                         except Exception as e:
                             logger.warning("Failed to send first response before queued message: %s", e)
@@ -17431,6 +18020,22 @@ class GatewayRunner:
                             "Queued follow-up for session %s: skipping resend because final streamed delivery was confirmed.",
                             session_key or "?",
                         )
+                        try:
+                            _media_adapter = self.adapters.get(source.platform)
+                            if _media_adapter:
+                                _media_event = MessageEvent(
+                                    text="",
+                                    message_type=MessageType.TEXT,
+                                    source=source,
+                                    message_id=event_message_id,
+                                )
+                                await self._deliver_media_from_response(
+                                    first_response,
+                                    _media_event,
+                                    _media_adapter,
+                                )
+                        except Exception as e:
+                            logger.debug("Queued first-response media delivery failed: %s", e)
                     # Release deferred bg-review notifications now that the
                     # first response has been delivered.  Pop from the
                     # adapter's callback dict (prevents double-fire in
